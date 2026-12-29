@@ -1,0 +1,169 @@
+# Task Board
+
+Owner: AI Project Manager. Updated after every completed task.
+Legend: `To do` · `In progress` · `In review` · `Blocked` · `Done`.
+The board is the source of truth. If a task is not `Done`, the feature is not claimed as finished.
+
+## Milestone 2 — Broadcast race weekend
+
+| ID | Task | Owner | Depends on | Status | Notes |
+| --- | --- | --- | --- | --- | --- |
+| ST-001 | Generate 35 studio role cards and workspace docs | Project Manager | — | Done | `docs/studio/roles`, generator script |
+| PLT-001 | Public preview deployment | Platform Engineer | build | Done | `fia-formula-1-nl7y8g-preview.freebuff.site` |
+| QL-001 | Qualifying session engine: stages, clock, laps, eliminations, grid penalties | Simulation Programmer | — | Done | `src/engine/qualifying.ts`; 5 engine tests |
+| QL-002 | Animated qualifying screen with FIA decisions | UI Programmer + Race Control Designer | QL-001 | Done | live clock, timing reorder, send out, delete lap, +3 grid, sweep, red flag |
+| QL-003 | Qualifying flow wiring: HQ → quali → grid → race; instant fallback | Lead Gameplay Programmer | QL-002 | Done | resume, instant simulate, start GP |
+| QL-004 | Qualifying QA: stage cuts, deleted laps, penalties, instant run | Gameplay Tester | QL-003 | Done | engine + browser tests at 390×844 |
+| RC-101 | Safety-car bunching and wet-weather spins | Race Simulation Specialist | — | Done | bunching tested; wet spin risk added (no dedicated test) |
+| RC-102 | Race model QA: SC gap compression, classification integrity | QA Director | RC-101 | Done | `tests/qualifying.test.ts` |
+| FIN-101 | Finance ledger: entries for fees, budgets, fines, prize money | Economy Designer + Database Engineer | — | Done | ledger in `financeLog`; income, costs, prizes, fines and exits all booked |
+| FIN-102 | Contracts and finance screen | Career Mode Designer + UI Programmer | FIN-101 | Done | Finance department screen: accounts, budget plan, agreements, contracts and audits |
+| AUD-101 | Web Audio engine: UI clicks and race alerts | Sound Designer | — | Done | synthesized, no assets |
+| AUD-102 | Sound controls and mute preference | UI Programmer | AUD-101 | Done | SFX button in topbar, Race Control and qualifying |
+| SAVE-101 | Manual slot save/load test with mocked storage | Database Engineer | — | Done | unit + browser reload test |
+| SAVE-102 | File import test, including malformed file | Database Engineer + Bug Hunter | — | Done | browser import of exported world + bad file |
+| DOC-101 | Architecture, decisions, QA and deployment docs | Technical Director + QA Director | — | Done | see studio folder |
+| PLT-002 | Production deploy of the green build | Platform Engineer | all above | Done | preview environment is the public URL |
+
+## Milestone 3 — The referee (stewarding)
+
+| ID | Task | Owner | Depends on | Status | Notes |
+| --- | --- | --- | --- | --- | --- |
+| STW-101 | Steward incident engine: contact, track limits, unsafe release, blocking, jump start, yellow and blue flags | Race Control Designer + Simulation Programmer | — | Done | `src/engine/stewards.ts`; one pending incident only |
+| STW-102 | Live incident panel with who, what and an animated still replay; race pauses for the call | UI Programmer + Race Control Designer | STW-101 | Done | `steward-modal` in `raceview.ts`, mini replay canvas |
+| STW-103 | Player calls: let it go, investigate, penalty menu (9 penalties) with instant effect on the timing tower | Lead Gameplay Programmer | STW-102 | Done | time, drive-through, stop-and-go, grid drop, points, DSQ |
+| STW-104 | Fairness score, reputation cost, team complaints, appeals, pressure from teams and press | Systems Designer | STW-103 | Done | correct/wrong verdict, appeal upheld removes the penalty |
+| STW-105 | Repeat offenders and consistency check in the season log | Data Analyst + Systems Designer | STW-104 | Done | `repeatOffenders`, `inaccurateCalls` |
+| STW-106 | In-game rulebook page and stewards log screen | UI Programmer | STW-104 | Done | Stewards nav screen; rulebook linked from it |
+| STW-107 | Steward state saved with the world and migrated | Database Engineer | STW-101 | Done | `World.steward`; 10 engine tests |
+| STW-108 | Steward QA at 390×844 and sheet layout on iPhone | QA Director + Gameplay Tester | STW-103 | Done | bottom sheet, no horizontal overflow |
+
+## Backlog (after Milestone 2)
+
+| ID | Task | Owner | Status |
+| --- | --- | --- | --- |
+| ENG-201 | Short-format weekends | Race Control Designer | Removed | No short-format session exists, so no points are claimed |
+| ENG-202 | Full contract negotiation loop with AI teams and drivers | Career Mode Designer | To do | Teams and drivers still re-sign themselves; the FIA sets the limits |
+| ENG-203 | Team cost-cap audit minigame and financial reports | Economy Designer | Partial | Audit and investigations are live; no deeper interactive audit |
+| ENG-204 | Marshal sector system and local yellows | Safety Specialist | To do |
+| ENG-205 | Practice sessions and setup work | Race Simulation Specialist | To do |
+| ENG-206 | Driver injury, replacement and medical protocols | Safety Specialist | To do |
+| PLT-201 | PWA manifest and offline shell | Platform Engineer | To do |
+| PLT-202 | Controller navigation for all menus | UI Programmer | To do |
+| PLT-203 | Native shell feasibility (Capacitor) | Platform Engineer | To do |
+
+## Milestone 4 — Reviewer fixes
+
+| ID | Task | Owner | Status | Notes |
+| --- | --- | --- | --- | --- |
+| FIX-101 | Single-column Departments and Cases at 390 px | UI Programmer | Done | `.dept-layout`, `.cases-layout`, `.stat-strip.four`; every screen 382 px wide at 390 |
+| FIX-102 | Season review shows the current season | Career Mode Designer | Done | No fallback to an older archive |
+| FIX-103 | Real steward penalties: points deduction and severe DSQ | Stewards Specialist | Done | `World.pointDeductions`; `harsh` calls allowed on high severity |
+| FIX-104 | Remove the fake short race | Race Control Designer | Done | Points, flags, "Shootout" labels and the regulation are gone; saved worlds are migrated |
+| FIX-105 | Automatic calls stay out of the fairness record | Systems Designer | Done | `autoResolveSteward` writes no decision and no score |
+
+## Closed this pass
+
+| ID | Task | Result |
+| --- | --- | --- |
+| BUG-014 | Qualifying grid penalty stayed in the session after the grid was set | Fixed; regression test added |
+| BUG-015 | Results screen overflowed horizontally at 390 px | Fixed with wrapped winner badges; rechecked at 390 |
+| BUG-016 | Instant race path duplicated race loops in the app | Replaced with `simulateActiveRaceHeadless` |
+| BUG-017 | Dev preview hostname changed and returned 403 | Restarted dev server with the new allowed host |
+| BUG-018 | Headless race stalled on a pending steward incident | `autoResolveSteward` runs in the headless loop and before publishing |
+| BUG-019 | Departments and Cases broke at 390 px | Single-column classes; all screens 382 px wide at 390 |
+| BUG-020 | Second season review showed the first season | Review uses the current year only |
+| BUG-021 | Points deduction did not move the standings | `World.pointDeductions` in `computeStandings`; 26 → 24 checked |
+| BUG-022 | DSQ and points always scored wrong | `harsh` calls fair on severe incidents |
+| BUG-023 | Fake short-race points and labels | Short-format rules removed and saved worlds migrated |
+| BUG-024 | Automatic calls counted on the fairness record | Auto calls record no decision |
+
+## Milestone 5 — Money and contracts
+
+| ID | Task | Owner | Status | Notes |
+| --- | --- | --- | --- | --- |
+| FIN-201 | FIA income: entry fees, broadcast share, sponsorship, fines | Economy Designer | Done | `src/engine/finance.ts`; broadcast follows reputation, sponsorship follows public opinion |
+| FIN-202 | FIA costs: salaries, travel, development, prize money | Economy Designer + Simulation Programmer | Done | one round billed per weekend; prize money leaves the FIA at season end |
+| FIN-203 | Season budget plan with limits and consequences | FIA Governance Designer | Done | staff, travel and development lines; short lines cost morale and reputation |
+| FIN-204 | Team commercial agreements: entry fee, prize share, cap level | Economy Designer | Done | `World.finance.agreements`; cap level follows the Team Budget Cap regulation |
+| FIN-205 | Cost cap audit with real penalties | Stewarding Specialist + Economy Designer | Done | audit opens a technical case; fine, points deduction or DSQ from the round |
+| FIN-206 | Driver and staff contracts with performance and exit clauses | Career Mode Designer | Done | length, value, target and exit fee; compliance audit opens procedural cases |
+| FIN-207 | Finance department screen | UI Programmer | Done | accounts, budget plan, agreements, contracts, cost cap; 382 px wide at 390 |
+| FIN-208 | Finance and contracts in the in-game rulebook | UI Programmer | Done | "Money and contracts" section |
+| FIN-209 | Finance tests and save migration | QA Director + Database Engineer | Done | 20 tests in `tests/finance.test.ts`; old saves get accounts |
+| FIN-210 | Season review shows the points deduction marker | UI Programmer | Done | archive stores deductions; "24 −2" checked at 390 |
+| QA-501 | Remove leftover short-format wording from studio docs | Project Manager | Done | generator updated and role cards regenerated |
+| QA-502 | Phone text clipping in rule rows and department cards | UI Programmer | Done | badges wrap; range inputs use no side margin; no element overflows |
+
+## Milestone 6 — Money rules from the reviewer
+
+| ID | Task | Owner | Status | Notes |
+| --- | --- | --- | --- | --- |
+| FIX-201 | One surplus rule that includes prize money | Economy Designer | Done | `balance()` returns income, cost, prize and net; badge and debt check use `net` |
+| FIX-202 | Fines are not billed again in later rounds | Economy Designer | Done | Round billing uses `recurringIncome()`; fines and sanctioning fees are one-off lines |
+| FIX-203 | Race sanctioning fee appears in the accounts | Economy Designer | Done | $1.8M × completed rounds, shown as "Race sanctioning fees" |
+| FIX-204 | Team Budget Cap change reaches agreements and audits | FIA Governance Designer | Done | `setRegulation('budgetCap')` rewrites every agreement `capLevel`; audit uses it |
+| FIX-205 | A DSQ decided before the result applies at the next round | Stewards Specialist | Done | `World.pendingDsq`; `applyPendingDsq()` runs in `finalizeRace` |
+| FIX-206 | Audit count never exceeds the allowance | UI Programmer | Done | Development line clamps `auditsLeft`; UI shows the clamped value |
+| FIX-207 | No contract starts over the FIA limit | Career Mode Designer | Done | Default limits 4 seasons / $18M; old saves migrate to the new defaults |
+| FIX-208 | Released and expired staff contracts leave the save | Database Engineer | Done | `syncContracts` keeps only active records; migration prunes too |
+
+## Milestone 7 — AI Stewarding Department
+
+| ID | Task | Owner | Status | Notes |
+| --- | --- | --- | --- | --- |
+| STW-101 | Architecture, hierarchy, data model and interface in docs/studio | Systems Designer | Done | `docs/studio/STEWARD_SYSTEM.md` |
+| STW-102 | Ten agents with identity, rank, authority and activity history | Stewards Specialist | Done | `src/engine/steward-dept.ts`; all ten have a working pipeline step |
+| STW-103 | Automatic incident detection and Race Control notification | Stewards Specialist | Done | Reads `race.incidents`; one case per incident; idempotent |
+| STW-104 | Nine-source evidence record with honest limits | Evidence Designer | Done | `buildEvidence()` marks a source available only when a real race field backs it; camera, radio and telemetry sources are named as missing limitations |
+| STW-105 | Guideline penalty system | Stewards Specialist | Done | `OFFENCE_GUIDE`; deterministic recommendation from severity, evidence and repeat record |
+| STW-106 | Driver and team hearings | Stewards Specialist | Done | Hearing Agent, summons, statements, questions, record |
+| STW-107 | Official FIA decision documents | UI Programmer | Done | number, Grand Prix, session, driver, team, incident, evidence, regulations, findings, decision, signer, timestamp |
+| STW-108 | Live race integration and document for referee calls | Systems Designer | Done | `runStewardDepartment()` in `finalizeRace` |
+| STW-109 | Player career roles and reviews | Career Mode Designer | Done | five roles; player decides in steward roles; review every 5 decisions |
+| STW-110 | Phone UI with tap-to-open panels | UI Programmer | Done | seven tabs on the Stewards screen |
+| STW-111 | Stewarding tests and save migration | QA Director | Done | 14 tests in `tests/stewarding.test.ts`; old saves get a department |
+| STW-112 | Remaining race events (unsafe release, flags, false start) | Race Simulation Specialist | Partial | The guide and data model support them; the race loop does not yet produce them |
+| STW-113 | Appeals and reviews of department decisions | Legal Designer | Partial | Race referee appeals exist; department decisions have no appeal flow yet |
+
+## Milestone 8 — Live Race Intelligence
+
+| ID | Task | Owner | Status | Notes |
+| --- | --- | --- | --- | --- |
+| RCI-101 | Intelligence architecture, agents and data model in docs/studio | Systems Designer | Done | `docs/studio/RACE_INTELLIGENCE.md` |
+| RCI-102 | Ten live agents with identity, rank, job and a real feed step | Broadcast Systems Designer | Done | `src/engine/raceintel.ts`; deterministic feed, no invented events |
+| RCI-103 | Track intelligence and corner explanations | Track Data Designer | Done | length, corners and DRS come from the circuit; surface, pit entry/exit, sector notes, braking zones and corner types are labelled as a generic guide, not track facts |
+| RCI-104 | Car and live telemetry page | Telemetry Engineer | Done | speed from real lap time; gear/RPM/throttle/brake/DRS from a labelled model |
+| RCI-105 | Tyre intelligence | Tyre Engineer | Done | real compound, wear and age; grip, temperature and remaining life modelled |
+| RCI-106 | Pit stop records, crew view and strategy | Pit Strategy Designer | Done | real `RaceState.pitStops`, stationary and pit-lane time, eight crew roles, undercut note |
+| RCI-107 | Weather and Race Control explanations | Race Control Designer | Done | real temperatures, wind, humidity, wetness; every flag explained |
+| RCI-108 | Tap-to-open Race Intelligence panel and camera zoom/follow | UI Programmer | Done | seven tabs; timing row opens the car page; 2D map only |
+| RCI-109 | Understand the Race learning mode | UX Writer | Done | every page gives a simple line and an advanced disclosure |
+| RCI-110 | Race intelligence tests and save migration | QA Director | Done | 18 tests in `tests/raceintel.test.ts`; old races get the new fields |
+| RCI-111 | Sprint races | Race Simulation Specialist | Not built | Removed earlier as fake; not rebuilt, so no sprint data is shown |
+| RCI-112 | Practice sessions | Race Simulation Specialist | Not built | No practice session exists in this build |
+| RCI-113 | 3D or native PC/console race view | Platform Engineer | Not built | The game is a 2D web build for phone and desktop browsers |
+
+## Milestone 9 — Review 2 fixes
+
+| ID | Task | Owner | Status | Notes |
+| --- | --- | --- | --- | --- |
+| REV2-901 | Keep the Race Intelligence panel live without closing player-opened parts | UI Programmer | Done | Feed notes update in place; the feed and car Advanced disclosures keep their open state; the car select stays in place |
+| REV2-902 | Make the evidence room honest | Evidence Designer | Done | `buildEvidence()` and `documentRefereeCalls()` use only real race fields; cameras, radios and telemetry are always missing limitations; a time penalty needs 3 real records |
+| REV2-903 | Label the corner and track guide as generic | Track Data Designer | Done | `TRACK_GUIDE`; surface, pit entry/exit, sector notes, braking zones, elevation and corner types are labelled as guide or estimate in data, feed and UI |
+| REV2-904 | Green flag affected cars and crew animation time | Race Control Designer | Done | Green flag affects no car (lapped cars removed); crew working window and animation duration follow the recorded `stationaryMs` |
+| REV2-905 | Cap case round, car selector and agent merit | Systems Designer | Done | Cost cap case uses the Finance round; car select keeps all 20 cars including DNF; agent reviews and merit change every fifth case |
+
+## Milestone 10 — Review 3 fixes and public source
+
+| ID | Task | Owner | Status | Notes |
+| --- | --- | --- | --- | --- |
+| REV3-1001 | Clamp telemetry and every displayed percentage to its real range | Telemetry Engineer | Done | Brake and throttle are clamped 0–100 %; gear, RPM, lap fraction, tyre wear/grip and weather wetness/humidity are clamped; weather UI and accuracy use the same limit |
+| REV3-1002 | Evidence never shows more laps than the race distance | Evidence Designer | Done | Timing uses `car.lap - 1` limited to `totalLaps` (for example 30 of 30); lap numbers in evidence text are limited to the race distance |
+| REV3-1003 | Write a no-further-action decision line once | Stewards Specialist | Done | `decisionLine()` writes the penalty label only when the detail does not already contain it; used by department and referee documents and the decision message |
+| REV3-1004 | DSQ cars at the bottom of the classification and saved as DSQ | Database Engineer + Stewards Specialist | Done | `markResultDsq()` and `reorderClassification()` move DSQ cars below every classified car, renumber positions and points, set the saved race car to `dsq`, and migration applies the same rule to old saves |
+| REV3-1005 | Publish the source on GitHub | Platform Engineer | Done | Full source, tests and docs pushed to `demoo5060-sketch/fia-formula-1` `main`; README has install, run, test and live link; no secrets, `node_modules` or build output |
+
+## Blockers
+
+No open blockers. Next: practice sessions (RCI-112), real sprint format (RCI-111), richer race events for the steward guide (STW-112).

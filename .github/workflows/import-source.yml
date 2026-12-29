@@ -1,0 +1,28 @@
+name: Import source
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Import the source archive
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-delay 3 https://fia-formula-1-nl7y8g-preview.freebuff.site/fia-source.tar.gz -o /tmp/fia-source.tar.gz
+          tar -xzf /tmp/fia-source.tar.gz -C .
+          rm -f .github/workflows/import-source.yml
+          git config user.name "Buffy"
+          git config user.email "noreply@freebuff.com"
+          git add -A
+          git commit -m "Add full source, tests and docs"
+          git push

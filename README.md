@@ -1,0 +1,83 @@
+# FIA: Formula 1
+
+A 2D Formula 1 governance simulator. You are the FIA President. You do not run a team or drive a car: you run the governing body. Direct races from Race Control, read the live Race Intelligence feed, manage ten FIA departments, write regulations, run the steward department, investigate incidents, sanction teams and drivers, and carry the championship through multiple seasons.
+
+Built with TypeScript, Vite and HTML5 Canvas. The simulation engine has no DOM dependency and is separated from the display layer. The game is a web build for phone and desktop browsers. Graphics are 2D and top-down.
+
+**Play it live:** https://fia-formula-1-nl7y8g-preview.freebuff.site
+
+## Install and run
+
+```bash
+npm install
+npm run dev
+```
+
+Open the URL that Vite prints (http://localhost:3000). On an iPhone, open the same address on your network and use "Add to Home Screen". The layout is built for a 390×844 screen with no sideways scroll.
+
+## Build and test
+
+```bash
+npm run build   # type-check + production build
+npm test        # run all engine tests (vitest)
+```
+
+## What you can do
+
+- **Main menu**: Career, Sandbox, four Scenarios and Custom Championship, plus Continue from the autosave.
+- **FIA headquarters**: reputation, public opinion, funds, open cases and the next event. Ten interactive departments with staff skill, morale, budgets and performance.
+- **Departments**: hire from a shortlist, promote, dismiss and allocate budgets. Performance affects how the FIA operates.
+- **Race Control**: live top-down circuit map with moving cars, live timing, gaps, intervals, lap counts, sectors, tyre compounds and wear, pit stops, weather, yellow and double-yellow flags, VSC, safety car, red flag, suspension, restart and early termination. Incidents appear live and can be sent straight to the stewards.
+- **Race Intelligence**: a live feed from ten AI agents with a simple and an advanced explanation. Track, corner, car, telemetry, tyre, pit crew, weather and flag pages open from the timing tower. Model values are labelled as model estimates; the game does not record data it does not have.
+- **Steward department**: ten agents handle detection, evidence, hearings, decisions and official FIA documents. A player in a steward role makes the call; the evidence room lists only the sources the race really records.
+- **Race decisions**: issue warnings, 5s and 10s penalties or disqualification from Race Control. Time penalties change the final classification. Decisions are recorded in the FIA database. Disqualified cars go to the bottom of the classification with zero points.
+- **Regulations**: technical, sporting, qualifying, financial, safety and penalty rules. Every change costs political capital and changes the simulation, team morale and the competitive order.
+- **Investigations**: evidence, official reports, involved parties, assigned officials and seven possible outcomes. Severe decisions can be appealed by AI teams.
+- **Finance and contracts**: FIA income and costs, budget plan with limits, team commercial agreements, driver and staff contracts, cost cap audits and real penalties. Every amount is booked in the ledger.
+- **Championship and history**: drivers' and constructors' standings, calendar results, season archives, career records, regulation history and the decisions database.
+- **AI world**: teams develop cars, replace principals, negotiate seats; drivers age, retire, become rookies; departments drift; media and public opinion react; teams protest and appeal.
+- **Persistence**: autosave plus three manual slots, JSON export and import. A save includes the live race, so you can leave and resume.
+
+## Controls
+
+- **Race Control keyboard**: `G` green, `Y` yellow, `U` double yellow, `V` VSC, `S` safety car, `R` red, `Space` pause, `E` end session.
+- **Touch**: all controls are buttons sized for phones. Use landscape for the largest circuit map.
+- **Gamepad (basic)**: A pause, X yellow, Y VSC, B red, Start increases speed.
+- **Speed**: 1×, 2× and 4×. A 30-lap race takes roughly 90 seconds at 1×.
+- **Quick simulate**: from HQ you can let Race Control run the race instantly and jump to the result.
+- **Sound**: synthesized Web Audio clicks and race alerts. The SFX button in the topbar mutes them.
+
+## Project structure
+
+```
+src/engine/     pure simulation (no DOM)
+  types.ts        data model
+  data.ts         teams, circuits, departments, regulations, track generation
+  world.ts        world creation, departments, regulations, cases, season rollover, standings, DSQ handling
+  race.ts         qualifying, live race tick, flags, incidents, penalties, classification
+  raceintel.ts    live Race Intelligence model (track, car, telemetry, tyres, pits, weather, flags)
+  stewards.ts     race referee: live incidents, calls, penalties, fairness record
+  stewarding.ts   steward department: evidence, hearings, decisions, FIA documents
+  steward-dept.ts steward agents, guidelines, labels
+  finance.ts      FIA accounts, budget plan, agreements, contracts, cost cap
+  qualifying.ts   qualifying stages, clock, eliminations, grid penalties
+  scenarios.ts    scripted scenarios and custom championships
+  save.ts         localStorage slots, export/import, migration
+src/ui/         display layer
+  app.ts          menu, HQ, departments, rules, cases, standings, history, finance, saves
+  raceview.ts     canvas circuit, live timing, race-control UI, Race Intelligence panel
+  qualifyingview.ts qualifying screen and FIA decisions
+  audio.ts        synthesized Web Audio
+  style.css       responsive motorsport interface
+tests/          engine tests (vitest)
+docs/studio/    design, architecture, QA, steward, race intelligence and task board docs
+```
+
+## Notes and limits
+
+- This is an **independent fan project with no licence**. Teams, drivers and many circuits are fictional placeholders. The "real-inspired" preset keeps fictional team and driver identities and uses real circuit names only.
+- The race simulation is a gameplay model, not a physics engine. It models lap pace, tyre wear, pit loss, weather, incidents and race-control effects. It is deterministic per seed.
+- Telemetry (gear, RPM, throttle, brake, DRS), tyre grip and temperature, and the corner guide are model values. They are labelled as estimates. The game does not record cameras, radio or a real telemetry trace. Fuel is not simulated.
+- There is no practice session and no sprint race in this build, so the game shows no practice or sprint data.
+- Saves are stored in browser `localStorage`, which is limited to a few MB. Export a save file for a permanent copy. Do not clear browser data without exporting.
+- Platform builds for PlayStation, Xbox and native iOS/Android are not produced here. The web build works on mobile browsers. There is no online play and no 3D.

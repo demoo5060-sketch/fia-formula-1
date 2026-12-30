@@ -285,6 +285,8 @@ export interface RaceCar {
   offSinceT: number | null;
   /** Driver directly ahead when the episode started, for the advantage check. */
   offAheadId: string | null;
+  /** True while the car ignores an active yellow flag (model). */
+  ignoringFlag: boolean;
   /** Lateral offset at the deepest point of the current off-track episode, metres. */
   offLat: number;
   /** Sim seconds until this car can take part in a new contact. */
@@ -297,7 +299,9 @@ export type IncidentType =
   | 'off-track'
   | 'track-limits'
   | 'weather'
-  | 'barrier';
+  | 'barrier'
+  | 'yellow-flag'
+  | 'unsafe-release';
 
 export interface RaceIncident {
   id: string;
@@ -314,6 +318,12 @@ export interface RaceIncident {
   recommended: string;
   handled: boolean;
   caseId: string | null;
+  /** Real wheel state at the event, when it is known (0-4). */
+  wheelsOutside?: number;
+  /** True when the event was an advantage gained or a repeated offence. */
+  advantage?: boolean;
+  /** Extra recorded fact for the evidence room (for example the gap in seconds). */
+  detail?: string;
 }
 
 export interface RaceLogEntry {
@@ -354,6 +364,22 @@ export interface RaceState {
   penaltiesIssued: string[];
   /** Recorded race samples for the replay and the incident replay. */
   replay: ReplayFrame[];
+  /** Sector (1-3) under a local yellow or double yellow, else null. */
+  flagSector: 1 | 2 | 3 | null;
+  /** Lap fraction of the event that caused the active flag, else null. */
+  flagFrac: number | null;
+  /** Plain-language reason for the active flag. */
+  flagCause: string | null;
+  /** Who set the active flag. */
+  flagSource: 'incident' | 'race-control' | 'player' | null;
+  /** Lap on which the active flag period started. */
+  flagSinceLap: number | null;
+  /** Driver ids already checked for yellow-flag discipline in this flag period. */
+  flagEvaluated: string[];
+  /** Driver ids that ignore the active yellow flag in this flag period. */
+  flagIgnorers: string[];
+  /** True while Race Control has closed the pit lane. */
+  pitClosed: boolean;
 }
 
 export interface QualiCar {
@@ -428,6 +454,8 @@ export interface StewardIncident {
   frac: number;
   /** Lateral offset of the car from the track centre line, metres. */
   lat?: number;
+  /** The real race incident this review comes from, when there is one. */
+  raceIncidentId?: string | null;
   description: string;
   severity: 'low' | 'medium' | 'high';
 }
@@ -454,6 +482,8 @@ export interface StewardDecision {
   reputationDelta: number;
   note: string;
   at: number;
+  /** The real race incident this call came from, when there is one. */
+  raceIncidentId?: string | null;
 }
 
 export interface StewardState {
@@ -465,6 +495,8 @@ export interface StewardState {
   streak: number;
   pressure: number;
   complaints: number;
+  /** Race incident ids already sent to the referee, so none is reviewed twice. */
+  reviewedIds: string[];
 }
 
 export type FinanceCategory =

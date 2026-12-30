@@ -4,6 +4,7 @@ import { emptyStewardState } from './stewards';
 import { createFinanceState } from './finance';
 import { createStewardDept } from './steward-dept';
 import { normaliseCamera } from './camera';
+import { cloneRegulations } from './data';
 
 export interface SaveMeta {
   slot: number;
@@ -77,16 +78,65 @@ export function saveGame(world: World, slot: number, label?: string): { ok: bool
   }
 }
 
-export function loadGame(slot: number): World | null {
+export interface LoadResult {
+  world: World | null;
+  /** Plain reason when the slot is empty or damaged. */
+  error: string | null;
+}
+
+/**
+ * Load a slot and say why it failed. A damaged or unreadable save never throws
+ * and never returns a half-built world; the slot stays as it is so the player
+ * can export it or start again.
+ */
+export function loadGameResult(slot: number): LoadResult {
   const store = storage();
-  if (!store) return null;
+  if (!store) return { world: null, error: 'This browser does not allow local saving.' };
+  let raw: string | null = null;
   try {
-    const raw = store.getItem(slotKey(slot));
-    if (!raw) return null;
-    return migrateWorld(JSON.parse(raw) as World);
+    raw = store.getItem(slotKey(slot));
   } catch {
-    return null;
+    return { world: null, error: 'The save could not be read from this browser.' };
   }
+  if (!raw) return { world: null, error: 'This slot is empty.' };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { world: null, error: 'This save is damaged: the data is not valid JSON. The slot was not changed.' };
+  }
+  const problem = saveShapeProblem(parsed);
+  if (problem) return { world: null, error: `This save is damaged: ${problem} The slot was not changed.` };
+  try {
+    return { world: migrateWorld(parsed as World), error: null };
+  } catch (err) {
+    return { world: null, error: `This save could not be loaded: ${(err as Error).message}` };
+  }
+}
+
+export function loadGame(slot: number): World | null {
+  return loadGameResult(slot).world;
+}
+
+/** Check the fields a world must have before any code touches it. */
+function saveShapeProblem(parsed: unknown): string | null {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'the file has no world data.';
+  const w = parsed as { [key: string]: unknown };
+  if (!Array.isArray(w.teams) || !w.teams.length) return 'the team list is missing or empty.';
+  if (!Array.isArray(w.drivers) || !w.drivers.length) return 'the driver list is missing or empty.';
+  if (!Array.isArray(w.calendar) || !w.calendar.length) return 'the race calendar is missing or empty.';
+  if (w.results != null && !Array.isArray(w.results)) return 'the results list is not a list.';
+  if (w.regulations != null && !Array.isArray(w.regulations)) return 'the regulations list is not a list.';
+  if (typeof w.raceIndex !== 'number' || !Number.isFinite(w.raceIndex) || w.raceIndex < 0) return 'the race index is not valid.';
+  if (w.raceIndex > w.calendar.length) return 'the race index is past the end of the calendar.';
+  if (typeof w.year !== 'number' || !Number.isFinite(w.year)) return 'the season year is not valid.';
+  const teamOk = w.teams.every((t) => t && typeof t === 'object' && typeof (t as { id?: unknown }).id === 'string' && typeof (t as { name?: unknown }).name === 'string');
+  if (!teamOk) return 'a team record is not valid.';
+  const driverOk = w.drivers.every((d) => d && typeof d === 'object' && typeof (d as { id?: unknown }).id === 'string' && typeof (d as { teamId?: unknown }).teamId === 'string');
+  if (!driverOk) return 'a driver record is not valid.';
+  const roundOk = w.calendar.every((r) => r && typeof r === 'object' && typeof (r as { round?: unknown }).round === 'number' && !!(r as { circuit?: unknown }).circuit);
+  if (!roundOk) return 'a calendar round is not valid.';
+  return null;
 }
 
 export function deleteSave(slot: number): void {
@@ -105,12 +155,26 @@ export function exportWorld(world: World): string {
   return JSON.stringify(world, null, 1);
 }
 
+/**
+ * Import a world from exported text. The text is checked first; a clear error
+ * says what is wrong. A file that passes is repaired and migrated like a save.
+ */
 export function importWorld(text: string): World {
-  const parsed = JSON.parse(text) as World;
-  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.teams) || !Array.isArray(parsed.calendar)) {
-    throw new Error('This file is not an FIA: Formula 1 save.');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('This file is not an FIA: Formula 1 save: the text is not valid JSON.');
   }
-  return migrateWorld(parsed);
+  const problem = saveShapeProblem(parsed);
+  if (problem) {
+    throw new Error(`This file is not an FIA: Formula 1 save: ${problem}`);
+  }
+  try {
+    return migrateWorld(parsed as World);
+  } catch (err) {
+    throw new Error(`This file could not be imported: ${(err as Error).message}`);
+  }
 }
 
 /** Fill in fields added after an older save was created. */
@@ -118,6 +182,7 @@ export function migrateWorld(world: World): World {
   world.version = WORLD_VERSION;
   world.timePenalties = world.timePenalties ?? {};
   world.gridPenalties = world.gridPenalties ?? {};
+  world.raceIndex = Math.max(0, Math.min(world.raceIndex ?? 0, world.calendar.length));
   world.news = world.news ?? [];
   world.cases = world.cases ?? [];
   world.decisions = world.decisions ?? [];
@@ -163,6 +228,13 @@ export function migrateWorld(world: World): World {
   for (const archive of world.archive) archive.deductions = archive.deductions ?? {};
   // The sprint format is gone. Old saves lose its rule, flags and points.
   world.regulations = (world.regulations ?? []).filter((r) => r.id !== 'sprintRaces');
+  // A rule added after this save was made gets its default value.
+  for (const def of cloneRegulations()) {
+    if (!world.regulations.some((r) => r.id === def.id)) world.regulations.push(def);
+  }
+  for (const reg of world.regulations) {
+    reg.value = Math.max(reg.min, Math.min(reg.max, Number.isFinite(reg.value) ? reg.value : def0(reg.id)));
+  }
   const qualiFormat = world.regulations.find((r) => r.id === 'qualifyingFormat');
   if (qualiFormat) {
     qualiFormat.max = 1;
@@ -171,8 +243,12 @@ export function migrateWorld(world: World): World {
   for (const round of world.calendar) delete (round as { sprint?: boolean }).sprint;
   for (const result of world.results) delete (result as { sprintWinnerId?: string | null }).sprintWinnerId;
   world.steward = { ...emptyStewardState(), ...(world.steward ?? {}) };
-  world.steward.decisions = world.steward.decisions ?? [];
+  world.steward.decisions = Array.isArray(world.steward.decisions) ? world.steward.decisions : [];
+  world.steward.reviewedIds = Array.isArray(world.steward.reviewedIds) ? world.steward.reviewedIds : [];
   world.steward.pending = world.steward.pending ?? null;
+  // A pending review from an old save has no real race incident behind it. Drop it so
+  // the referee never pauses the race on an incident that did not happen.
+  if (world.steward.pending && !world.steward.pending.raceIncidentId) world.steward.pending = null;
   if (world.lastRace) {
     delete (world.lastRace as { sprint?: boolean }).sprint;
     delete (world.lastRace as { sprintOrder?: string[] }).sprintOrder;
@@ -183,6 +259,20 @@ export function migrateWorld(world: World): World {
     world.lastRace.speed = world.lastRace.speed ?? 1;
     world.lastRace.finalized = world.lastRace.finalized ?? false;
     world.lastRace.pitStops = world.lastRace.pitStops ?? [];
+    // Flag fields added with sector flags and the pit-lane control.
+    world.lastRace.safetyCarUntilLap = world.lastRace.safetyCarUntilLap ?? 0;
+    world.lastRace.flagSector = null;
+    world.lastRace.flagFrac = world.lastRace.flagFrac ?? null;
+    world.lastRace.flagCause = world.lastRace.flagCause ?? null;
+    world.lastRace.flagSource = world.lastRace.flagSource ?? null;
+    world.lastRace.flagSinceLap = world.lastRace.flagSinceLap ?? null;
+    world.lastRace.flagEvaluated = [];
+    world.lastRace.flagIgnorers = [];
+    world.lastRace.pitClosed = world.lastRace.pitClosed ?? false;
+    if (world.lastRace.status !== 'running' && world.lastRace.status !== 'suspended') {
+      world.lastRace.flagSector = null;
+      world.lastRace.pitClosed = false;
+    }
     const weather = world.lastRace.weather;
     if (weather) {
       const wet = weather.wetness ?? 0;
@@ -197,6 +287,7 @@ export function migrateWorld(world: World): World {
       car.tyreAge = car.tyreAge ?? 0;
       car.lastPitLap = car.lastPitLap ?? null;
       Object.assign(car, { lat: 0, yaw: 0, offTrack: false, wheelsOutside: 0, trackLimitStrikes: 0, offSinceT: null, offAheadId: null, offLat: 0, contactCooldown: 0, ...pickTrackFields(car as unknown as { [key: string]: unknown }) });
+      car.ignoringFlag = false;
     }
     world.lastRace.replay = Array.isArray(world.lastRace.replay) ? world.lastRace.replay.filter((f) => f && typeof f.t === 'number' && Array.isArray(f.c)) : [];
     for (const inc of world.lastRace.incidents ?? []) {
@@ -206,7 +297,8 @@ export function migrateWorld(world: World): World {
   }
   // Older saves kept DSQ cars in their finishing slot. Move them to the bottom
   // and save the matching race car as DSQ.
-  for (const result of world.results) reorderClassification(result);
+  // Score every result again with the world's points scale (the fastest-lap bonus depends on it).
+  for (const result of world.results) reorderClassification(result, world);
   if (world.lastRace) {
     const lastResult = world.results.find((r) => r.year === world.lastRace!.year && r.round === world.lastRace!.round);
     if (lastResult) {
@@ -231,6 +323,11 @@ export function migrateWorld(world: World): World {
     if (typeof d.number !== 'number' || !Number.isFinite(d.number)) d.number = fallbackNumber(world, d.id);
   }
   return world;
+}
+
+/** Default value for a rule that an old save does not have. */
+function def0(id: string): number {
+  return id === 'pointsSystem' ? 0 : 0;
 }
 
 /** Keep only the new track fields that exist, so older cars get safe defaults. */

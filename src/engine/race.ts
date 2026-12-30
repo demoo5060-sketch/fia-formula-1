@@ -21,13 +21,16 @@ import {
   logFinance,
   openCase,
   pointsFor,
+  fastestLapBonus,
+  pointsSystemOf,
+  awardPenaltyPoints,
   POINTS,
   recalculatePoints,
   rngOf,
   saveRng,
 } from './world';
 import { Rng, clamp, formatLapTime, round2, uid } from './rng';
-import { autoResolveSteward, maybeSpawnStewardIncident } from './stewards';
+import { autoResolveSteward, queueRefereeReview } from './stewards';
 import { runStewardDepartment } from './stewarding';
 import {
   BARRIER_M,
@@ -48,6 +51,8 @@ import { recordReplayFrame } from './replay';
 
 /** Simulation seconds per real second at 1x speed. */
 export const SIM_RATE = 30;
+/** Half-width of the racing line in metres. Our model for a car "stopped on the racing line". */
+export const RACING_LINE_M = 4.5;
 const PIT_LOSS_SECONDS = 21;
 
 /* ------------------------------------------------------------------ */
@@ -147,6 +152,7 @@ export function startRace(world: World, opts: { autoControl?: boolean; grid?: Qu
       offAheadId: null,
       offLat: 0,
       contactCooldown: 0,
+      ignoringFlag: false,
     };
   });
   world.timePenalties = {};
@@ -210,6 +216,14 @@ export function startRace(world: World, opts: { autoControl?: boolean; grid?: Qu
     redFlagCause: null,
     penaltiesIssued: [],
     replay: [],
+    flagSector: null,
+    flagFrac: null,
+    flagCause: null,
+    flagSource: null,
+    flagSinceLap: null,
+    flagEvaluated: [],
+    flagIgnorers: [],
+    pitClosed: false,
   };
 
   // Wet weather start: everyone begins on wet-weather tyres.
@@ -253,6 +267,9 @@ function lapTimeMs(world: World, race: RaceState, car: RaceCar, rng: Rng, gapAhe
     ms += car.tyre === 'inter' ? 1400 : 2800;
     ms *= 1 + (1 - wet) * 0.05;
   }
+  // Wet-weather skill is our model: consistency and racecraft set the time lost in the wet.
+  const wetSkill = clamp((driver.consistency + driver.racecraft) / 200, 0, 1);
+  if (wet > 0.02) ms += wet * (1 - wetSkill) * 2400;
   const wear = clamp(car.tyreWear, 0, 100) / 100;
   ms += Math.pow(wear, 1.6) * 5200 * (tyreFactor / 100);
   const remaining = Math.max(0, race.totalLaps - car.lap);
@@ -284,6 +301,12 @@ export function stepRace(world: World, dtRealMs: number): void {
   race.elapsed += simS;
   const geo = buildTrack(race.circuit);
   const green = race.flag === 'green';
+  const localYellow = race.flag === 'yellow' || race.flag === 'double-yellow';
+  const neutralAll = race.flag === 'sc' || race.flag === 'vsc';
+  // Sector flags are local: only cars in the flagged sector slow down (model).
+  const flagSector = localYellow ? race.flagSector : null;
+  const inFlagged = (frac: number) => !localYellow || flagSector == null || sectorOfFrac(frac) === flagSector;
+  const globalQueue = neutralAll || (localYellow && flagSector == null);
   const flagFactor = race.flag === 'sc' ? 0.55 : race.flag === 'vsc' ? 0.72 : race.flag === 'yellow' ? 0.86 : race.flag === 'double-yellow' ? 0.62 : 1;
   const holdGap = HOLD_GAP_M / geo.lengthM;
   const queueGap = (CAR_LENGTH_M + 0.35) / geo.lengthM;
@@ -303,7 +326,9 @@ export function stepRace(world: World, dtRealMs: number): void {
     if (car.pitTimer > 0) continue;
     const ahead = i > 0 ? standings[i - 1] : null;
     const behind = i < standings.length - 1 ? standings[i + 1] : null;
-    updateLateral(world, race, geo, car, ahead, behind, simS, rng, green);
+    // A car outside a local yellow sector still races normally.
+    const carGreen = green || (localYellow && !car.ignoringFlag && !inFlagged(lapFractionOf(car.distance)));
+    updateLateral(world, race, geo, car, ahead, behind, simS, rng, carGreen);
   }
 
   // 2. Distance, laps and pit stops.
@@ -314,23 +339,30 @@ export function stepRace(world: World, dtRealMs: number): void {
       if (car.pitTimer <= 0) {
         car.pitTimer = 0;
         car.lat = geo.pit.side * (TRACK_HALF_WIDTH_M - 0.5);
+        checkUnsafeRelease(world, race, geo, car, standings);
       }
       continue;
     }
     const ahead = idx > 0 ? standings[idx - 1] : null;
     let gapAhead = 999;
     if (ahead) gapAhead = ((ahead.distance - car.distance) * car.lapMs) / 1000;
-    let step = (simMs / car.lapMs) * flagFactor;
+    // A driver who ignores a yellow flag keeps racing speed in the flagged sector.
+    const ignoring = localYellow && car.ignoringFlag;
+    const carFrac = lapFractionOf(car.distance);
+    const carInFlag = inFlagged(carFrac);
+    const speedFactor = ignoring ? 1 : localYellow && !carInFlag ? 1 : flagFactor;
+    let step = (simMs / car.lapMs) * speedFactor;
     // A car cannot pass through the car ahead unless there is room beside it.
     if (ahead && ahead.pitTimer <= 0) {
       const gap = ahead.distance - car.distance;
       const sep = Math.abs(car.lat - ahead.lat);
-      if (green) {
+      const raceHere = green || (localYellow && !ignoring && !carInFlag);
+      if (raceHere) {
         if (gap < holdGap * 4 && sep < PASS_CLEAR_M && car.distance + step > ahead.distance - holdGap) {
           step = Math.max(0, ahead.distance - holdGap - car.distance);
         }
-      } else {
-        // Under a neutralised track the field queues nose to tail and cannot overtake.
+      } else if (!ignoring) {
+        // Under a neutralised track, or inside a local yellow sector, cars queue and cannot overtake.
         const limit = ahead.distance - queueGap;
         if (car.distance + step > limit) step = Math.max(0, limit - car.distance);
       }
@@ -391,6 +423,45 @@ export function stepRace(world: World, dtRealMs: number): void {
   // 4. Track limits, off-track episodes and barrier hits.
   updateTrackLimits(world, race, geo, rng);
 
+  // 4b. Yellow flag discipline (model). Once per car per flag period, each driver in the
+  // flagged sector either slows or ignores the flag. A driver who ignores it keeps racing
+  // speed and gets a real yellow-flag incident from the positions above.
+  if (localYellow) {
+    for (const car of race.cars) {
+      if (car.status !== 'running' || car.pitTimer > 0) continue;
+      const frac = lapFractionOf(car.distance);
+      if (!inFlagged(frac)) continue;
+      if (race.flagEvaluated.includes(car.driverId)) continue;
+      race.flagEvaluated.push(car.driverId);
+      const driver = getDriver(world, car.driverId);
+      const pIgnore = clamp((1 - driver.consistency / 100) * 0.26 + (driver.aggression / 100) * 0.1, 0.02, 0.45) * (0.6 + race.weather.wetness * 0.6);
+      if (!rng.chance(pIgnore)) continue;
+      car.ignoringFlag = true;
+      race.flagIgnorers.push(car.driverId);
+      const sector = sectorOfFrac(frac);
+      const turn = turnNumberAt(geo, frac);
+      const where = turn ? `turn ${turn}` : 'the main straight';
+      const flagName = race.flag === 'double-yellow' ? 'double yellow' : 'yellow';
+      addRaceIncident(race, {
+        t: race.elapsed,
+        lap: Math.min(race.lap, race.totalLaps),
+        type: 'yellow-flag',
+        cars: [car.driverId],
+        frac,
+        lat: car.lat,
+        description: `${driver.name} does not slow for the ${flagName} flag in sector ${sector} at ${where}. The car keeps racing speed while the sector is under ${flagName}.`,
+        severity: 'high',
+        recommended: 'Review the yellow flag infringement. A time penalty may be justified.',
+      });
+      race.log.unshift({
+        t: race.elapsed,
+        lap: race.lap,
+        text: `YELLOW FLAG INFRINGEMENT: ${driver.name} keeps racing speed in sector ${sector} at ${where}.`,
+        kind: 'incident',
+      });
+    }
+  }
+
   // Safety car and VSC bunch the field back together.
   if (race.flag === 'sc' || race.flag === 'vsc') {
     const bunch = race.cars.filter((c) => c.status === 'running' && c.pitTimer <= 0).sort((a, b) => b.distance - a.distance || a.grid - b.grid);
@@ -406,8 +477,8 @@ export function stepRace(world: World, dtRealMs: number): void {
     }
   }
 
-  // Prevent overtaking under neutralised conditions.
-  if (race.flag !== 'green') {
+  // Prevent overtaking under neutralised conditions. A local yellow is handled per car above.
+  if (globalQueue) {
     const queue = race.cars.filter((c) => c.status === 'running' && c.pitTimer <= 0).sort((a, b) => b.distance - a.distance || a.grid - b.grid);
     for (let i = 1; i < queue.length; i++) {
       const ahead = queue[i - 1];
@@ -422,7 +493,7 @@ export function stepRace(world: World, dtRealMs: number): void {
       (race.flag === 'sc' || race.flag === 'vsc' || race.flag === 'yellow' || race.flag === 'double-yellow') &&
       race.lap >= race.safetyCarUntilLap
     ) {
-      setRaceFlag(world, 'green', 'Track is clear. Racing resumes.');
+      setRaceFlag(world, 'green', 'Track is clear. Green flag. Racing resumes.', { source: 'race-control' });
     }
   }
 
@@ -433,8 +504,8 @@ export function stepRace(world: World, dtRealMs: number): void {
     createIncident(world, race, rng);
   }
 
-  // Steward incidents wait for the player's call.
-  if (!race.finalized) maybeSpawnStewardIncident(world, race, rng);
+  // The referee reviews real race incidents, oldest first. One review waits for the player's call.
+  if (!race.finalized) queueRefereeReview(world, race);
 
   // Weather drift.
   if (rng.chance(simS * 0.01)) {
@@ -661,7 +732,11 @@ function handleContact(world: World, race: RaceState, geo: TrackGeo, behind: Rac
     c.yaw = (rng.chance(0.5) ? 1 : -1) * rng.range(0.9, 2.2);
     c.distance -= rng.range(0.001, 0.003);
   }
-  const outcome = out && victim ? `${getDriver(world, victim.driverId).name} stops with damage.` : spun ? 'One car spins but continues.' : 'Both cars continue.';
+  const outcomeNote = out && victim
+    ? ` ${getDriver(world, victim.driverId).name} stops with damage${Math.abs(victim.lat) <= TRACK_HALF_WIDTH_M + 0.5 ? ' on the racing surface' : ' off the racing surface'}.`
+    : spun
+      ? ' One car spins on the racing surface but continues.'
+      : ' Both cars continue.';
   addRaceIncident(race, {
     t: race.elapsed,
     lap: Math.min(race.lap, race.totalLaps),
@@ -669,7 +744,7 @@ function handleContact(world: World, race: RaceState, geo: TrackGeo, behind: Rac
     cars: [behind.driverId, ahead.driverId],
     frac,
     lat: (behind.lat + ahead.lat) / 2,
-    description: `${b.name} and ${a.name} make ${kind} at ${where} on lap ${Math.min(race.lap, race.totalLaps)}. ${outcome}`,
+    description: `${b.name} and ${a.name} make ${kind} at ${where} on lap ${Math.min(race.lap, race.totalLaps)}.${outcomeNote}`,
     severity: out ? 'high' : impact > 0.55 || spun ? 'medium' : 'low',
     recommended: out || impact > 0.6 ? 'Stewards should review the contact for a possible penalty.' : 'Review the contact. A warning may be enough.',
   });
@@ -679,7 +754,22 @@ function handleContact(world: World, race: RaceState, geo: TrackGeo, behind: Rac
     text: `CONTACT: ${b.name} and ${a.name} make ${kind} at ${where}${out ? ' — one car is out' : ''}.`,
     kind: 'incident',
   });
-  if (out || impact > 0.6) maybeNeutralise(world, race, rng, `Contact between ${b.name} and ${a.name}`, out);
+  // Race Control rules (model): a car stopped on the racing line brings out the Safety Car
+  // (at 50 % or more) or a double yellow. A car that spins on the surface, or stops on the
+  // surface away from the racing line, gets a sector double yellow. A contact where both
+  // cars drive on gets no flag.
+  if (out && victim) {
+    const lat = Math.abs(victim.lat);
+    const onSurface = lat <= TRACK_HALF_WIDTH_M + 0.5;
+    neutraliseFor(world, race, {
+      frac,
+      reason: `Contact between ${b.name} and ${a.name} at ${where}`,
+      stoppedOnTrack: onSurface,
+      onRacingLine: onSurface && lat <= RACING_LINE_M,
+    });
+  } else if (spun) {
+    neutraliseFor(world, race, { frac, reason: `${b.name} and ${a.name} make contact and a car spins at ${where}`, stoppedOnTrack: true, onRacingLine: false });
+  }
 }
 
 /** Off-track, barrier and wheel state for every car that is on track. */
@@ -793,7 +883,8 @@ function barrierHit(world: World, race: RaceState, geo: TrackGeo, car: RaceCar, 
     text: `BARRIER: ${driver.name} hits the barrier at ${where}${out ? ' and is out.' : '.'}`,
     kind: 'incident',
   });
-  maybeNeutralise(world, race, rng, `${driver.name} has hit the barrier at ${where}`, true);
+  // The car is off the racing surface at the barrier, so the sector gets a local yellow (model).
+  neutraliseFor(world, race, { frac, reason: `${driver.name} has hit the barrier at ${where}`, stoppedOnTrack: false });
 }
 
 function wetSpin(world: World, race: RaceState, car: RaceCar, rng: Rng): void {
@@ -821,21 +912,35 @@ function wetSpin(world: World, race: RaceState, car: RaceCar, rng: Rng): void {
 function wearPerLap(world: World, race: RaceState, car: RaceCar, rng: Rng): number {
   const factor = (world.regulations.find((r) => r.id === 'tyreWear')?.value ?? 100) / 100;
   const base = car.tyre === 'soft' ? 3.4 : car.tyre === 'medium' ? 2.6 : car.tyre === 'hard' ? 2.1 : car.tyre === 'inter' ? 3.0 : 3.6;
-  return base * factor * (0.85 + rng.next() * 0.3) * (1 + race.weather.wetness * 0.25);
+  // Tyre management is our model: a consistent driver uses the tyres more gently.
+  const driver = getDriver(world, car.driverId);
+  const management = clamp(1.12 - (driver.consistency / 100) * 0.28, 0.82, 1.12);
+  return base * factor * management * (0.85 + rng.next() * 0.3) * (1 + race.weather.wetness * 0.25);
 }
 
+/**
+ * Pit strategy (model). Driver consistency and aggression and team reliability
+ * set when a car stops. The pit lane must be open.
+ */
 function shouldPit(world: World, race: RaceState, car: RaceCar, rng: Rng): boolean {
   if (car.pitTimer > 0 || car.status !== 'running') return false;
+  if (race.pitClosed) return false;
   const remaining = race.totalLaps - car.lap;
   if (remaining <= 1) return false;
   const wet = race.weather.wetness;
   const dryTyre = car.tyre === 'soft' || car.tyre === 'medium' || car.tyre === 'hard';
   if (wet > 0.45 && dryTyre) return true;
   if (wet < 0.18 && !dryTyre) return true;
-  const threshold = 56 + (car.driverId.charCodeAt(car.driverId.length - 1) % 18);
+  const driver = getDriver(world, car.driverId);
+  const team = getTeam(world, car.teamId);
+  // A consistent driver looks after the tyres and stops later; a strong team reads the wear better.
+  const threshold = clamp(64 - (driver.consistency - 50) * 0.35 - (team.reliability - 70) * 0.08, 46, 78);
   if (wet <= 0.45 && car.tyreWear > threshold && remaining > 3) return true;
-  // A small random tactical undercut.
-  if (remaining > 8 && race.lap % 11 === 0 && rng.chance(0.12)) return true;
+  // Safety car: a cheap stop when the tyres are old enough (model).
+  if (race.flag === 'sc' && remaining > 5 && car.tyreAge >= 4 && car.tyreWear > 20) return true;
+  // Undercut: an aggressive driver in the second half of the race stops early to attack (model).
+  if (remaining > 8 && remaining < 26 && car.tyreWear > threshold - 16 && driver.aggression > 62 && race.lap - (car.lastPitLap ?? 0) >= 6) return true;
+  void rng;
   return false;
 }
 
@@ -880,8 +985,8 @@ function pitStop(world: World, race: RaceState, car: RaceCar, rng: Rng): void {
     lap: car.lap,
     tyreFrom,
     tyreTo,
-    // Crew work is fixed per car, so the timing is repeatable, not random.
-    stationaryMs: 2200 + (car.driverId.charCodeAt(car.driverId.length - 1) % 7) * 120,
+    // Crew work is our model: a more reliable team loses less stationary time. Fixed per car, so it is repeatable.
+    stationaryMs: Math.round(clamp(1900 + (100 - getTeam(world, car.teamId).reliability) * 12 + (car.driverId.charCodeAt(car.driverId.length - 1) % 5) * 60, 1900, 3600)),
     totalMs: Math.round(loss * 1000),
     planned,
     reason,
@@ -929,7 +1034,15 @@ function createIncident(world: World, race: RaceState, rng: Rng): void {
       severity: 'high', recommended: 'Retirement confirmed. Neutralise the session.',
     });
     race.log.unshift({ t: race.elapsed, lap: race.lap, text: `RETIREMENT: ${driver.name} (${team.name}) stops with a mechanical failure.`, kind: 'incident' });
-    maybeNeutralise(world, race, rng, `${driver.name} stopped on track`, true);
+    // Only a car stopped on the racing surface triggers a neutralisation; a car in the run-off does not.
+    if (Math.abs(car.lat) <= TRACK_HALF_WIDTH_M + 0.5) {
+      neutraliseFor(world, race, {
+        frac,
+        reason: `${driver.name} stops at ${where} with a mechanical failure`,
+        stoppedOnTrack: true,
+        onRacingLine: Math.abs(car.lat) <= RACING_LINE_M,
+      });
+    }
   } else {
     addRaceIncident(race, {
       t: race.elapsed, lap: Math.min(race.lap, race.totalLaps), type: 'mechanical', cars: [car.driverId], frac, lat: car.lat,
@@ -940,24 +1053,102 @@ function createIncident(world: World, race: RaceState, rng: Rng): void {
   }
 }
 
-function maybeNeutralise(world: World, race: RaceState, rng: Rng, reason: string, serious: boolean): void {
-  if (!race.autoControl) return;
-  const threshold = (world.regulations.find((r) => r.id === 'safetyCarThreshold')?.value ?? 50) / 100;
-  if (serious && rng.chance(threshold)) {
-    setRaceFlag(world, 'sc', `SAFETY CAR: ${reason}.`);
-  } else if (rng.chance(0.45 + threshold * 0.4)) {
-    setRaceFlag(world, 'yellow', `YELLOW: ${reason}. Local sector neutralised.`);
+/** Race-control neutralisation rules (model). No dice: the flag follows from the event. */
+function neutraliseFor(world: World, race: RaceState, opts: { frac: number; reason: string; stoppedOnTrack: boolean; onRacingLine?: boolean }): void {
+  if (!race.autoControl || race.finalized || race.flag !== 'green') return;
+  const threshold = world.regulations.find((r) => r.id === 'safetyCarThreshold')?.value ?? 50;
+  const sector = sectorOfFrac(opts.frac);
+  if (opts.stoppedOnTrack) {
+    if (threshold >= 50 && opts.onRacingLine) {
+      setRaceFlag(world, 'sc', `SAFETY CAR: ${opts.reason}. A car is stopped on the racing line in sector ${sector}.`, { frac: opts.frac, source: 'incident' });
+    } else {
+      setRaceFlag(world, 'double-yellow', `DOUBLE YELLOW (sector ${sector}): ${opts.reason}. A car is stopped on the racing surface in sector ${sector}.`, { frac: opts.frac, source: 'incident' });
+    }
+    return;
   }
+  setRaceFlag(world, 'yellow', `YELLOW (sector ${sector}): ${opts.reason}. The car is off the racing surface.`, { frac: opts.frac, source: 'incident' });
+}
+
+/**
+ * A car leaves its pit box while another car is still in the pit lane and about to
+ * leave its own box. Our model window is short: the other car is released within
+ * `releaseWindowMs` of this car. A weaker team (lower reliability) gets a wider
+ * window. Both cars come from real pit timers, so the incident is repeatable.
+ */
+export function releaseWindowMs(teamReliability: number): number {
+  return Math.round(clamp(1200 - teamReliability * 8, 400, 800));
+}
+
+function checkUnsafeRelease(world: World, race: RaceState, geo: TrackGeo, released: RaceCar, standings: RaceCar[]): void {
+  const windowMs = releaseWindowMs(getTeam(world, released.teamId).reliability);
+  const risk = standings.find((c) => c.driverId !== released.driverId && c.status === 'running' && c.pitTimer > 0 && c.pitTimer <= windowMs);
+  if (!risk) return;
+  const gapMs = Math.round(risk.pitTimer);
+  const a = getDriver(world, released.driverId);
+  const b = getDriver(world, risk.driverId);
+  released.damage = clamp(released.damage + (gapMs < 600 ? 6 : 2), 0, 100);
+  risk.damage = clamp(risk.damage + 2, 0, 100);
+  addRaceIncident(race, {
+    t: race.elapsed,
+    lap: Math.min(race.lap, race.totalLaps),
+    type: 'unsafe-release',
+    cars: [released.driverId, risk.driverId],
+    frac: geo.pit.entry,
+    lat: geo.pit.side * geo.pit.offsetM,
+    description: `${a.name} is released from its pit box into the path of ${b.name}, who is still in the pit lane. The gap at release is ${gapMs} ms.`,
+    severity: gapMs < 600 ? 'medium' : 'low',
+    recommended: 'Review the unsafe release. A time penalty for the team that released the car may be justified.',
+  });
+  race.log.unshift({
+    t: race.elapsed,
+    lap: race.lap,
+    text: `UNSAFE RELEASE: ${a.name} is released into the path of ${b.name} in the pit lane (${gapMs} ms gap).`,
+    kind: 'incident',
+  });
 }
 
 /* ------------------------------------------------------------------ */
 /* Race control decisions                                              */
 /* ------------------------------------------------------------------ */
 
-export function setRaceFlag(world: World, flag: Flag, reason: string): void {
+/** Sector (1-3) of a lap fraction 0-1. */
+export function sectorOfFrac(frac: number): 1 | 2 | 3 {
+  const f = clamp(frac, 0, 0.9999);
+  return (Math.floor(f * 3) + 1) as 1 | 2 | 3;
+}
+
+/**
+ * Set the race flag. A yellow or double yellow is local: give `frac` of the event
+ * (or `sector`) and only that sector is slowed. With no sector a yellow covers the
+ * whole track. The cause and the lap period are stored for the UI and the evidence.
+ */
+export function setRaceFlag(world: World, flag: Flag, reason: string, opts: { frac?: number | null; sector?: 1 | 2 | 3 | null; source?: 'incident' | 'race-control' | 'player' } = {}): void {
   const race = world.lastRace;
   if (!race || race.finalized) return;
+  if (race.flag === 'red' && flag !== 'green' && flag !== 'sc') return;
+  const frac = opts.frac ?? null;
   race.flag = flag;
+  if (flag === 'green') {
+    race.safetyCarUntilLap = 0;
+    race.redFlagCause = null;
+    race.flagSector = null;
+    race.flagFrac = null;
+    race.flagCause = null;
+    race.flagSource = null;
+    race.flagSinceLap = null;
+    clearFlagDiscipline(race);
+  } else {
+    const sector = flag === 'yellow' || flag === 'double-yellow'
+      ? opts.sector ?? (frac != null ? sectorOfFrac(frac) : null)
+      : null;
+    // A new flag period resets the yellow-flag discipline.
+    clearFlagDiscipline(race);
+    race.flagSector = sector;
+    race.flagFrac = frac;
+    race.flagCause = reason;
+    race.flagSource = opts.source ?? 'race-control';
+    race.flagSinceLap = race.lap;
+  }
   if (flag === 'sc' || flag === 'vsc') {
     race.safetyCarUntilLap = race.lap + 3;
     race.status = 'running';
@@ -967,11 +1158,27 @@ export function setRaceFlag(world: World, flag: Flag, reason: string): void {
   } else if (flag === 'red') {
     race.status = 'suspended';
     race.redFlagCause = reason;
-  } else if (flag === 'green') {
-    race.safetyCarUntilLap = 0;
-    race.redFlagCause = null;
   }
   race.log.unshift({ t: race.elapsed, lap: race.lap, text: reason, kind: 'flag' });
+}
+
+function clearFlagDiscipline(race: RaceState): void {
+  race.flagEvaluated = [];
+  race.flagIgnorers = [];
+  for (const car of race.cars) car.ignoringFlag = false;
+}
+
+/** Open or close the pit lane. A closed pit lane blocks every planned stop. */
+export function setPitLaneClosed(world: World, closed: boolean): void {
+  const race = world.lastRace;
+  if (!race || race.finalized || race.pitClosed === closed) return;
+  race.pitClosed = closed;
+  race.log.unshift({
+    t: race.elapsed,
+    lap: race.lap,
+    text: closed ? 'PIT LANE CLOSED: No car may enter the pit lane.' : 'PIT LANE OPEN: Cars may stop.',
+    kind: 'flag',
+  });
 }
 
 export function restartRace(world: World): void {
@@ -982,6 +1189,12 @@ export function restartRace(world: World): void {
   race.flag = 'sc';
   race.safetyCarUntilLap = race.lap + 2;
   race.redFlagCause = null;
+  race.flagSector = null;
+  race.flagFrac = null;
+  race.flagCause = 'RACE RESTART: The safety car leads the field away.';
+  race.flagSource = 'race-control';
+  race.flagSinceLap = race.lap;
+  clearFlagDiscipline(race);
   race.log.unshift({ t: race.elapsed, lap: race.lap, text: 'RACE RESTART: The safety car leads the field away.', kind: 'flag' });
 }
 
@@ -1002,7 +1215,7 @@ export function endRaceNow(world: World): void {
   race.log.unshift({ t: race.elapsed, lap: race.lap, text: 'The session has been ended early by Race Control. Classification is provisional.', kind: 'flag' });
 }
 
-export type QuickPenalty = '5s' | '10s' | 'dsq' | 'warning';
+export type QuickPenalty = '5s' | '10s' | 'drive-through' | 'stop-go' | 'dsq' | 'warning';
 
 export function racePenalty(world: World, driverId: string, kind: QuickPenalty): string {
   const race = world.lastRace;
@@ -1015,7 +1228,8 @@ export function racePenalty(world: World, driverId: string, kind: QuickPenalty):
     const secs = kind === '5s' ? 5 : 10;
     car.penaltySeconds += secs;
     car.penaltyNotes.push(`+${secs}s`);
-    driver.penaltyPoints += 1;
+    // Penalty points are our model: 2 points for a time penalty, 0 for a warning.
+    const sanction = awardPenaltyPoints(world, driver, 2).sanction;
     race.penaltiesIssued.push(`${driver.name}: ${secs}s penalty`);
     race.log.unshift({ t: race.elapsed, lap: race.lap, text: `PENALTY: ${driver.name} receives a ${secs}-second time penalty.`, kind: 'penalty' });
     world.decisions.unshift({
@@ -1024,11 +1238,40 @@ export function racePenalty(world: World, driverId: string, kind: QuickPenalty):
       outcome: `${secs}s time penalty`,
       detail: `${secs}-second penalty issued during the ${race.circuit.name} race by Race Control.`,
     });
-    return `${driver.name}: ${secs}s penalty applied.`;
+    return `${driver.name}: ${secs}s penalty applied.${sanction ? ' Penalty point limit reached: back of grid at the next race.' : ''}`;
+  }
+  if (kind === 'drive-through' || kind === 'stop-go') {
+    // A drive-through or stop-go must be served on track. Our model of the time it costs
+    // is 18 s for a drive-through and 22 s for a stop-go. A car that has already finished,
+    // or is out of the race, cannot serve it; it converts to a time penalty after the race.
+    const lossMs = kind === 'drive-through' ? 18000 : 22000;
+    const convert = kind === 'drive-through' ? 20 : 30;
+    const label = kind === 'drive-through' ? 'Drive-through penalty' : 'Stop-go penalty';
+    let note: string;
+    if (car.status === 'running') {
+      car.lapMs += lossMs;
+      car.penaltyNotes.push(kind === 'drive-through' ? 'DT' : 'SG');
+      note = `${label} for ${driver.name}. The car serves it on track and loses about ${lossMs / 1000} s.`;
+    } else {
+      car.penaltySeconds += convert;
+      car.penaltyNotes.push(`+${convert}s`);
+      note = `${label} for ${driver.name} cannot be served because the car is not running. It converts to a ${convert}-second time penalty (model).`;
+    }
+    const sanction = awardPenaltyPoints(world, driver, 2).sanction;
+    race.penaltiesIssued.push(`${driver.name}: ${label.toLowerCase()}`);
+    race.log.unshift({ t: race.elapsed, lap: race.lap, text: `PENALTY: ${note}`, kind: 'penalty' });
+    world.decisions.unshift({
+      id: uid('dec'), year: world.year, round: race.round,
+      title: `Race Control penalty — ${driver.name}`, caseId: '',
+      outcome: label,
+      detail: `${note} Issued during the ${race.circuit.name} race by Race Control.`,
+    });
+    return `${note}${sanction ? ' Penalty point limit reached: back of grid at the next race.' : ''}`;
   }
   if (kind === 'dsq') {
     car.status = 'dsq';
     car.finishTime = null;
+    awardPenaltyPoints(world, driver, 3);
     race.penaltiesIssued.push(`${driver.name}: disqualified`);
     race.log.unshift({ t: race.elapsed, lap: race.lap, text: `DISQUALIFIED: ${driver.name} is excluded from the session.`, kind: 'penalty' });
     world.decisions.unshift({
@@ -1040,9 +1283,15 @@ export function racePenalty(world: World, driverId: string, kind: QuickPenalty):
     updatePositions(race);
     return `${driver.name} disqualified.`;
   }
-  driver.penaltyPoints += 1;
+  // A warning is a reprimand. It carries no penalty points (model).
   race.penaltiesIssued.push(`${driver.name}: official warning`);
   race.log.unshift({ t: race.elapsed, lap: race.lap, text: `WARNING: ${driver.name} receives an official warning.`, kind: 'penalty' });
+  world.decisions.unshift({
+    id: uid('dec'), year: world.year, round: race.round,
+    title: `Race Control warning — ${driver.name}`, caseId: '',
+    outcome: 'Official warning',
+    detail: `${driver.name} receives an official warning during the ${race.circuit.name} race by Race Control. A warning carries no penalty points (model).`,
+  });
   return `${driver.name} warned.`;
 }
 
@@ -1193,9 +1442,10 @@ export function finalizeRace(world: World): RaceResult | null {
   const classification: ClassificationEntry[] = ordered.map((car, i) => {
     const isFinished = car.status === 'finished';
     const time = isFinished ? round2((car.finishTime ?? 0) + car.penaltySeconds) : null;
-    let points = isFinished ? pointsFor(i + 1) : 0;
+    // Scoring uses the world's points scale; the fastest-lap bonus exists only in some scales.
+    let points = isFinished ? pointsFor(i + 1, pointsSystemOf(world).value) : 0;
     const isFl = race.fastestLap?.driverId === car.driverId && isFinished && i < 10;
-    if (isFl) points += 1;
+    if (isFl) points += fastestLapBonus(pointsSystemOf(world).value);
     return {
       driverId: car.driverId,
       teamId: car.teamId,

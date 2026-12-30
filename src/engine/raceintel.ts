@@ -391,7 +391,7 @@ export function flagMeanings(race: RaceState): FlagMeaning[] {
     { flag: 'Yellow', meaning: 'Danger ahead. Slow down, do not overtake, be ready to stop.', appliesTo: 'The affected sector', status: race.flag === 'yellow' ? 'ACTIVE' : 'Not active' },
     { flag: 'Double yellow', meaning: 'Serious danger. Slow a lot and be ready to stop.', appliesTo: 'The affected sector', status: race.flag === 'double-yellow' ? 'ACTIVE' : 'Not active' },
     { flag: 'Red', meaning: 'Session stopped. Cars return to the pit lane.', appliesTo: 'All cars', status: race.flag === 'red' ? 'ACTIVE' : 'Not active' },
-    { flag: 'Blue', meaning: 'A lapped car must let a faster car through.', appliesTo: 'Lapped cars', status: 'Shown by the marshals when needed' },
+    { flag: 'Blue', meaning: 'A lapped car must let a faster car through. This rule exists, but the current simulation does not show blue flags.', appliesTo: 'Lapped cars', status: 'Not used in this build' },
     { flag: 'Black', meaning: 'A car must return to the pits and stop.', appliesTo: 'One car', status: 'Not used in this build' },
     { flag: 'Black and white', meaning: 'Warning for unsporting behaviour.', appliesTo: 'One car', status: 'Not used in this build' },
     { flag: 'Chequered', meaning: 'The session is complete.', appliesTo: 'All cars', status: race.status === 'finished' ? 'ACTIVE' : 'Not yet' },
@@ -405,20 +405,28 @@ export interface ControlInfo {
   safetyCar: string;
   restart: string;
   incidents: number;
+  /** The recorded cause of the active flag, else null. */
+  cause: string | null;
+  /** The sector under a local yellow or double yellow, else null. */
+  sector: number | null;
 }
 
 export function controlInfo(world: World, race: RaceState): ControlInfo {
+  const sector = race.flag === 'yellow' || race.flag === 'double-yellow' ? race.flagSector ?? null : null;
+  const where = sector ? `sector ${sector}` : 'the whole track';
   const meanings: Record<RaceState['flag'], { active: string; meaning: string }> = {
     green: { active: 'Green flag', meaning: 'The track is clear. Racing continues at full speed.' },
-    yellow: { active: 'Yellow flag', meaning: 'Danger in one sector. Cars must slow and must not overtake.' },
-    'double-yellow': { active: 'Double yellow flag', meaning: 'Serious danger. Cars must slow a lot and be ready to stop.' },
+    yellow: { active: 'Yellow flag', meaning: `Danger in ${where}. Cars in ${where} slow down and must not overtake (model). Cars outside ${where} race at full speed.` },
+    'double-yellow': { active: 'Double yellow flag', meaning: `Serious danger in ${where}. Cars in ${where} slow a lot and must be ready to stop (model).` },
     vsc: { active: 'Virtual Safety Car', meaning: 'All cars must hold the delta time. Overtaking is not allowed.' },
     sc: { active: 'Safety Car', meaning: 'The field follows the Safety Car. Overtaking is not allowed and the gaps are compressed.' },
     red: { active: 'Red flag', meaning: 'The session is stopped. Cars return to the pit lane.' },
   };
   const affected: string[] = [];
   if (race.flag === 'yellow' || race.flag === 'double-yellow' || race.flag === 'red' || race.flag === 'sc' || race.flag === 'vsc') {
-    const incident = race.incidents[race.incidents.length - 1];
+    // Prefer the incident that sits at the flag's recorded lap fraction; otherwise use the oldest report.
+    const linked = race.flagFrac != null ? race.incidents.find((i) => Math.abs(i.frac - (race.flagFrac as number)) < 0.005 && i.cars.length) : undefined;
+    const incident = linked ?? race.incidents[race.incidents.length - 1];
     for (const id of incident?.cars ?? []) {
       const d = world.drivers.find((x) => x.id === id);
       if (d) affected.push(d.name);
@@ -432,6 +440,8 @@ export function controlInfo(world: World, race: RaceState): ControlInfo {
     safetyCar: race.flag === 'sc' ? `Safety Car is on track. It returns to the pits after lap ${race.safetyCarUntilLap}.` : race.flag === 'vsc' ? 'VSC is active. The field is held to a fixed delta.' : 'No Safety Car or VSC at this moment.',
     restart: race.flag === 'red' ? 'The session restarts with a standing restart after the track is clear.' : race.flag === 'sc' || race.flag === 'vsc' ? 'When the incident is clear, the race resumes with a rolling restart.' : 'A restart is only needed after a red flag or a Safety Car period.',
     incidents: race.incidents.length,
+    cause: race.flagCause ?? null,
+    sector,
   };
 }
 

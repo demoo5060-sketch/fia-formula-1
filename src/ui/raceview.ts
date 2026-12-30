@@ -17,6 +17,7 @@ import {
   racePenalty,
   restartRace,
   setRaceFlag,
+  setPitLaneClosed,
   stepRace,
   timingTower,
 } from '../engine/race';
@@ -27,6 +28,7 @@ import {
   PENALTY_LABELS,
   QUICK_PENALTIES,
   ruleFor,
+  RULEBOOK_MODEL_NOTE,
 } from '../engine/stewards';
 import { TYRE_COLORS, TYRE_LABELS } from '../engine/data';
 import { clamp, formatGap, formatLapTime } from '../engine/rng';
@@ -142,6 +144,8 @@ export class RaceView {
 
   /* Camera */
   private cam: CameraPrefs;
+  /** Sector chosen for a player yellow flag. null = whole track. */
+  private flagSector: 1 | 2 | 3 | null = null;
   private camView: CameraView;
   private camFrac = 0;
   private camLat = 0;
@@ -355,6 +359,13 @@ export class RaceView {
                 <div class="tiny muted">FLAGS &amp; NEUTRALISATION</div>
                 <button class="btn ghost small" data-r-action="auto" id="auto-btn">Toggle auto</button>
               </div>
+              <div class="row wrap" style="gap:5px;margin-bottom:6px" id="flag-sector-row">
+                <span class="tiny muted">Yellow sector:</span>
+                <button class="chip active" data-r-action="flag-sector" data-id="0">All</button>
+                <button class="chip" data-r-action="flag-sector" data-id="1">S1</button>
+                <button class="chip" data-r-action="flag-sector" data-id="2">S2</button>
+                <button class="chip" data-r-action="flag-sector" data-id="3">S3</button>
+              </div>
               <div class="flag-btns">
                 <button class="btn flagbtn green" data-r-action="flag" data-id="green">Green</button>
                 <button class="btn flagbtn yellow" data-r-action="flag" data-id="yellow">Yellow</button>
@@ -363,8 +374,10 @@ export class RaceView {
                 <button class="btn flagbtn sc" data-r-action="flag" data-id="sc">Safety car</button>
                 <button class="btn flagbtn red" data-r-action="flag" data-id="red">Red flag</button>
                 <button class="btn ghost" data-r-action="restart">Restart</button>
+                <button class="btn ghost" data-r-action="pit-lane" id="pit-lane-btn">Pit lane: OPEN</button>
                 <button class="btn danger" data-r-action="end">End session</button>
               </div>
+              <div class="tiny dim mt-8" id="flag-cause"></div>
               <div class="penalty-bar">
                 <select id="penalty-driver" aria-label="Select driver for a penalty">
                   ${this.race.cars
@@ -377,9 +390,11 @@ export class RaceView {
                 <button class="btn small" data-r-action="penalty" data-id="warning">Warning</button>
                 <button class="btn small" data-r-action="penalty" data-id="5s">+5s</button>
                 <button class="btn small" data-r-action="penalty" data-id="10s">+10s</button>
+                <button class="btn small" data-r-action="penalty" data-id="drive-through">DT</button>
+                <button class="btn small" data-r-action="penalty" data-id="stop-go">SG</button>
                 <button class="btn small danger" data-r-action="penalty" data-id="dsq">DSQ</button>
               </div>
-              <div class="tiny dim mt-8">Auto Race Control deploys flags for incidents. Turn it off to make every call yourself.</div>
+              <div class="tiny dim mt-8">Auto Race Control sets a flag only from a real incident: a car stopped on the racing line gets the Safety Car (at 50 % or more) or a double yellow, a car off the surface gets a local yellow. With AUTO off, you set the flag. Yellow and double yellow cover only the sector you select.</div>
             </div>
           </div>
 
@@ -448,7 +463,7 @@ export class RaceView {
               <button class="btn ghost small mt-8" data-r-action="s-pen-back">Back</button>
             </div>
             <div class="sm-result" id="steward-result" hidden></div>
-            <div class="tiny dim sm-foot">The race is paused while you decide. The replay uses the recorded race positions. Your call counts for the season log.</div>
+            <div class="tiny dim sm-foot">The race is paused while you decide. This review comes from a recorded race incident. The replay uses the recorded race positions. Your call counts for the season log.</div>
           </div>
         </div>
       </div>
@@ -662,17 +677,33 @@ export class RaceView {
       audio.click();
       return;
     }
+    if (action === 'flag-sector') {
+      this.flagSector = id === '0' ? null : (Number(id) as 1 | 2 | 3);
+      this.root.querySelectorAll<HTMLElement>('[data-r-action="flag-sector"]').forEach((c) => c.classList.toggle('active', c.dataset.id === id));
+      return;
+    }
+    if (action === 'pit-lane') {
+      setPitLaneClosed(this.world, !this.race.pitClosed);
+      audio.click();
+      this.cb.toast(this.race.pitClosed ? 'Pit lane closed.' : 'Pit lane open.', this.race.pitClosed ? 'bad' : 'good');
+      this.cb.autosave();
+      this.updateDom(true);
+      return;
+    }
     if (action === 'flag') {
       const flag = id as Flag;
+      const sector = this.flagSector;
+      const local = flag === 'yellow' || flag === 'double-yellow';
+      const where = local ? (sector ? `sector ${sector}` : 'the whole track') : '';
       const reasons: Record<Flag, string> = {
         green: 'GREEN FLAG: Race Control declares the track clear.',
-        yellow: 'YELLOW FLAG: Sector neutralised. No overtaking.',
-        'double-yellow': 'DOUBLE YELLOW: Extreme caution. Drivers must be prepared to stop.',
-        vsc: 'VIRTUAL SAFETY CAR: Field neutralised at reduced speed.',
-        sc: 'SAFETY CAR DEPLOYED: Field bunched behind the safety car.',
-        red: 'RED FLAG: Session suspended. Cars return to the pit lane.',
+        yellow: `YELLOW FLAG (${where}): Set by the Race Director. Cars in ${where} slow down and must not overtake.`,
+        'double-yellow': `DOUBLE YELLOW (${where}): Set by the Race Director. Cars in ${where} slow a lot and must be ready to stop.`,
+        vsc: 'VIRTUAL SAFETY CAR: Field neutralised at reduced speed. Set by the Race Director.',
+        sc: 'SAFETY CAR DEPLOYED: Field bunched behind the safety car. Set by the Race Director.',
+        red: 'RED FLAG: Session suspended. Cars return to the pit lane. Set by the Race Director.',
       };
-      setRaceFlag(this.world, flag, reasons[flag]);
+      setRaceFlag(this.world, flag, reasons[flag], { sector: local ? sector : null, source: 'player' });
       audio.flag(flag);
       this.cb.toast(FLAG_META[flag].label, flag === 'red' ? 'bad' : undefined);
       this.cb.autosave();
@@ -1137,11 +1168,12 @@ export class RaceView {
       what.innerHTML = `
         <div class="sm-driver"><span class="team-dot" style="background:${culpritTeam.color}"></span><b>${esc(culprit.name)}</b> <span class="dim">#${culprit.number} · ${esc(culpritTeam.name)} · P${this.carPosition(inc.culpritId)}</span></div>
         ${other && otherTeam ? `<div class="sm-driver"><span class="team-dot" style="background:${otherTeam.color}"></span><b>${esc(other.name)}</b> <span class="dim">#${other.number} · ${esc(otherTeam.name)} · P${this.carPosition(inc.otherId ?? '')}</span></div>` : ''}
-        <div class="sm-desc">${esc(inc.description)}</div>`;
+        <div class="sm-desc">${esc(inc.description)}</div>
+        <div class="tiny dim sm-foot">Recorded incident: lap fraction ${inc.frac.toFixed(3)}, lateral offset ${(inc.lat ?? 0).toFixed(1)} m from the centre line, sector ${Math.min(3, Math.floor(inc.frac * 3) + 1)}${inc.turn ? `, turn ${inc.turn}` : ''}, t = ${inc.t.toFixed(1)} s.</div>`;
     }
     const ruleEl = this.root.querySelector('#steward-rule');
     if (ruleEl) {
-      ruleEl.innerHTML = `<b>Rulebook:</b> ${esc(rule.rule)}<br><b>Usual call:</b> <span class="teal-text">${esc(PENALTY_LABELS[rule.usual])}</span> · ${esc(rule.hint)}`;
+      ruleEl.innerHTML = `<b>Rulebook (our model):</b> ${esc(rule.rule)}<br><b>Usual call:</b> <span class="teal-text">${esc(PENALTY_LABELS[rule.usual])}</span> · ${esc(rule.hint)}<br><span class="tiny dim">${esc(RULEBOOK_MODEL_NOTE)}</span>`;
     }
     const result = this.root.querySelector('#steward-result') as HTMLElement | null;
     if (result) {
@@ -1728,6 +1760,13 @@ export class RaceView {
     if (flagEl) flagEl.textContent = meta.label;
     const swatch = this.root.querySelector('#flag-swatch');
     if (swatch) swatch.className = `flag-swatch ${meta.cls}`;
+    const causeEl = this.root.querySelector('#flag-cause');
+    if (causeEl) causeEl.textContent = race.flagCause ? (race.flagSector && !/sector/i.test(race.flagCause) ? `${race.flagCause} (sector ${race.flagSector})` : race.flagCause) : race.flag === 'green' ? 'Track clear. No active flag.' : '';
+    const pitBtn = this.root.querySelector('#pit-lane-btn');
+    if (pitBtn) {
+      pitBtn.textContent = race.pitClosed ? 'Pit lane: CLOSED' : 'Pit lane: OPEN';
+      pitBtn.classList.toggle('danger', race.pitClosed);
+    }
     const scState = this.root.querySelector('#sc-state');
     if (scState) {
       scState.textContent =

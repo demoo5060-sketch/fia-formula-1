@@ -1,15 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { advanceSeason, computeStandings, createWorld, rngOf } from '../src/engine/world';
+import { advanceSeason, computeStandings, createWorld } from '../src/engine/world';
 import { startRace, stepRace, simulateActiveRaceHeadless, timingTower } from '../src/engine/race';
 import { importWorld, exportWorld } from '../src/engine/save';
+import type { IncidentType, RaceIncident, RaceState, StewardOffence, World } from '../src/engine/types';
 import {
-  createStewardIncident,
   decideStewardCall,
   emptyStewardState,
   HEAVY_PENALTIES,
   PENALTY_LABELS,
   QUICK_PENALTIES,
   repeatOffenders,
+  reviewRaceIncident,
   RULEBOOK,
   ruleFor,
 } from '../src/engine/stewards';
@@ -20,8 +21,41 @@ function newRace(seed = 4242) {
   return { world, race };
 }
 
-function spawn(world: ReturnType<typeof newRace>['world'], race: ReturnType<typeof newRace>['race'], offence: Parameters<typeof createStewardIncident>[3]) {
-  const inc = createStewardIncident(world, race, rngOf(world), offence);
+/**
+ * Add a real race incident to the race, then send it to the referee. The referee
+ * has no incident generator of its own: every review comes from a race incident.
+ */
+const SPAWN_TYPE: Record<StewardOffence, [IncidentType, RaceIncident['severity']]> = {
+  contact: ['collision', 'high'],
+  'track-limits': ['track-limits', 'low'],
+  'unsafe-release': ['unsafe-release', 'medium'],
+  blocking: ['collision', 'medium'],
+  'jump-start': ['collision', 'low'],
+  'yellow-flag': ['yellow-flag', 'high'],
+  'blue-flag': ['collision', 'low'],
+};
+let spawnCount = 0;
+
+function spawn(world: World, race: RaceState, offence: StewardOffence) {
+  const [type, severity] = SPAWN_TYPE[offence];
+  spawnCount += 1;
+  const twoCars = type === 'collision' || type === 'unsafe-release';
+  const ri: RaceIncident = {
+    id: `inc-test-${spawnCount}`,
+    t: race.elapsed,
+    lap: Math.min(race.lap, race.totalLaps),
+    type,
+    cars: race.cars.slice(0, twoCars ? 2 : 1).map((c) => c.driverId),
+    frac: 0.42,
+    lat: 1.2,
+    description: `Recorded ${type} test event on lap ${Math.min(race.lap, race.totalLaps)} at turn 4.`,
+    severity,
+    recommended: 'Review the event.',
+    handled: false,
+    caseId: null,
+  };
+  race.incidents.unshift(ri);
+  const inc = reviewRaceIncident(world, race, ri.id);
   expect(inc).not.toBeNull();
   return inc!;
 }
@@ -146,7 +180,7 @@ describe('steward incidents', () => {
 
   it('opens an investigation and defers the call', () => {
     const { world, race } = newRace(1212);
-    spawn(world, race, 'blocking');
+    spawn(world, race, 'contact');
     const res = decideStewardCall(world, 'investigate');
     expect(res.decision?.verdict).toBe('deferred');
     expect(world.steward.pending).toBeNull();

@@ -18,7 +18,8 @@ import type {
   StewardAgent,
   World,
 } from './types';
-import { addNews, getDriver, getTeam, markResultDsq, recalculatePoints } from './world';
+import { addNews, addRaceTimePenalty, awardPenaltyPoints, getDriver, getTeam, markResultDsq, recalculatePoints } from './world';
+import { REPLAY_STRIDE } from './replay';
 import {
   EVIDENCE_LABEL,
   OFFENCE_GUIDE,
@@ -39,10 +40,16 @@ import { clamp, round2, uid } from './rng';
 /* Incident types the race simulation can feed                         */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Race incident types that open a department investigation after the race.
+ * A plain off-track moment, a barrier hit, a mechanical failure and a weather
+ * spin do not open a case; Race Control handles those during the race.
+ */
 const RACE_TYPE_MAP: Partial<Record<RaceIncident['type'], DeptOffence>> = {
   collision: 'causing-collision',
-  'off-track': 'track-limits',
   'track-limits': 'track-limits',
+  'yellow-flag': 'yellow-flag',
+  'unsafe-release': 'unsafe-release',
 };
 
 function severityOf(ri: RaceIncident, _offence: DeptOffence): DeptIncident['severity'] {
@@ -77,7 +84,7 @@ function decisionLine(label: string, detail: string): string {
  * no camera video, no radio audio and no throttle or brake trace, so those
  * sources are always listed as missing limitations.
  */
-export function buildEvidence(world: World, race: RaceState, driverId: string, lap: number, _severity: DeptIncident['severity']): EvidenceItem[] {
+export function buildEvidence(world: World, race: RaceState, driverId: string, lap: number, _severity: DeptIncident['severity'], incidentId?: string | null): EvidenceItem[] {
   const car = race.cars.find((c) => c.driverId === driverId) ?? null;
   const driver = world.drivers.find((d) => d.id === driverId);
   const code = driver?.code ?? 'this car';
@@ -87,7 +94,34 @@ export function buildEvidence(world: World, race: RaceState, driverId: string, l
   const lengthKm = (race.circuit.baseLap * 212) / 3600;
   const avgKph = car && lapMs ? Math.round((lengthKm / (lapMs / 1000)) * 3600) : null;
   const logCount = race.log?.length ?? 0;
-  const incidentLinked = race.incidents.some((i) => i.lap === lapNo && i.cars.includes(driverId));
+  // The real incident record for this case: the linked one, or the first one on this lap for the driver.
+  const ri: RaceIncident | null =
+    (incidentId ? race.incidents.find((i) => i.id === incidentId) : null) ??
+    race.incidents.find((i) => i.lap === lapNo && i.cars.includes(driverId)) ??
+    null;
+  const incidentLinked = !!ri;
+  // The recorded replay sample nearest to the incident time (the replay stores real positions).
+  let replayNote = '';
+  if (ri && car && race.replay?.length) {
+    const idx = race.cars.findIndex((c) => c.driverId === driverId);
+    let best: { t: number; distance: number; lat: number } | null = null;
+    let bestDt = Number.POSITIVE_INFINITY;
+    for (const frame of race.replay) {
+      const dt = Math.abs(frame.t - ri.t);
+      if (dt >= bestDt) continue;
+      const o = idx * REPLAY_STRIDE;
+      if (idx < 0 || frame.c.length < o + REPLAY_STRIDE) continue;
+      bestDt = dt;
+      best = { t: frame.t, distance: frame.c[o] / 10000, lat: frame.c[o + 1] / 10 };
+    }
+    if (best) {
+      const f = ((best.distance % 1) + 1) % 1;
+      replayNote = ` The recorded replay sample at ${best.t.toFixed(1)} s places ${code} at lap fraction ${f.toFixed(3)} and lateral offset ${best.lat.toFixed(1)} m from the centre line.`;
+    }
+  }
+  const incidentText = ri
+    ? ` Incident ${ri.id} on lap ${ri.lap}: ${ri.description} Recorded lap fraction ${ri.frac.toFixed(3)}, lateral offset ${ri.lat.toFixed(1)} m, severity ${ri.severity}.${replayNote}`
+    : '';
   const items: EvidenceItem[] = [];
 
   items.push({
@@ -133,7 +167,7 @@ export function buildEvidence(world: World, race: RaceState, driverId: string, l
     label: EVIDENCE_LABEL.positioning,
     available: !!car,
     detail: car
-      ? `Race data places ${code} on lap ${Math.min(car.lap, race.totalLaps)} of ${race.totalLaps} in position ${car.position}, with ${car.stops} pit stop(s).`
+      ? `Race data places ${code} on lap ${Math.min(car.lap, race.totalLaps)} of ${race.totalLaps} in position ${car.position}, with ${car.stops} pit stop(s).${incidentText}`
       : 'The race has no car record for this driver.',
   });
   items.push({
@@ -149,7 +183,7 @@ export function buildEvidence(world: World, race: RaceState, driverId: string, l
     label: EVIDENCE_LABEL['race-control'],
     available: logCount > 0,
     detail: logCount > 0
-      ? `The Race Control log holds ${logCount} entries for this session and the flag was ${race.flag}. ${incidentLinked ? `An incident on lap ${lapNo} lists ${code}.` : `No incident record links ${code} to lap ${lapNo}.`}`
+      ? `The Race Control log holds ${logCount} entries for this session. At the time of the record the flag was ${race.flag}${race.flagCause ? ` (${race.flagCause})` : ''}. ${incidentLinked ? `An incident on lap ${lapNo} lists ${code}.` : `No incident record links ${code} to lap ${lapNo}.`}`
       : 'The Race Control log is empty for this session.',
   });
   return items;
@@ -217,37 +251,50 @@ function prepareHearing(world: World, incident: DeptIncident, penalty: DeptPenal
 /* Penalty effect on the championship                                  */
 /* ------------------------------------------------------------------ */
 
+/** Penalty points (model) go through the world helper so the limit sanction always applies. */
+function givePoints(world: World, driverId: string, points: number): string {
+  const driver = getDriver(world, driverId);
+  const res = awardPenaltyPoints(world, driver, points);
+  if (res.sanction) return ` Penalty point limit reached: back of grid at the next race.`;
+  return '';
+}
+
 function applyPenalty(world: World, incident: DeptIncident, penalty: DeptPenalty, result: RaceResult | null): string {
   const driver = getDriver(world, incident.driverId);
   const team = getTeam(world, driver.teamId);
   const label = PENALTY_TEXT[penalty];
   if (penalty === 'nfa') return 'No further action. The incident is closed.';
   if (penalty === 'warning' || penalty === 'reprimand') {
-    driver.penaltyPoints += 1;
+    // A warning or reprimand carries no penalty points (model).
     team.morale = clamp(team.morale - 1, 0, 100);
-    return `${driver.name} receives a ${label.toLowerCase()} and one penalty point.`;
+    return `${driver.name} receives a ${label.toLowerCase()}. A warning carries no penalty points.`;
   }
   if (penalty === '5s' || penalty === '10s') {
     const secs = penalty === '5s' ? 5 : 10;
-    driver.penaltyPoints += 2;
-    world.timePenalties[driver.id] = (world.timePenalties[driver.id] ?? 0) + secs;
+    // The time goes onto this round's classification when the car has a race time.
+    // If there is no classification time, it carries to the next race.
+    const applied = addRaceTimePenalty(world, driver.id, secs, result);
+    const pts = givePoints(world, driver.id, 2);
     driver.morale = clamp(driver.morale - 5, 0, 100);
     team.morale = clamp(team.morale - 3, 0, 100);
-    return `${secs} seconds added to the next race time for ${driver.name}. Two penalty points.`;
+    return `${secs} seconds added for ${driver.name}: ${applied.text} Two penalty points.${pts}`;
   }
   if (penalty === 'drive-through' || penalty === 'stop-go') {
-    // The session is over, so the unserved penalty converts to a grid drop.
-    driver.penaltyPoints += 2;
-    world.gridPenalties[driver.id] = (world.gridPenalties[driver.id] ?? 0) + 5;
+    // The race is over, so the car cannot serve the penalty on track. Our model: a drive-through
+    // becomes a 20-second time penalty and a stop-go becomes a 30-second time penalty, added to
+    // this round's classification (or to the next race when there is no classification time).
+    const secs = penalty === 'drive-through' ? 20 : 30;
+    const applied = addRaceTimePenalty(world, driver.id, secs, result);
+    const pts = givePoints(world, driver.id, 2);
     driver.morale = clamp(driver.morale - 7, 0, 100);
     team.morale = clamp(team.morale - 5, 0, 100);
-    return `The ${label.toLowerCase()} converts to a five-place grid penalty for the next round. Two penalty points.`;
+    return `The race is over, so the ${label.toLowerCase()} cannot be served on track. It converts to a ${secs}-second time penalty (model): ${applied.text} Two penalty points.${pts}`;
   }
   if (penalty === 'grid-drop') {
-    driver.penaltyPoints += 1;
     world.gridPenalties[driver.id] = (world.gridPenalties[driver.id] ?? 0) + 3;
+    const pts = givePoints(world, driver.id, 1);
     driver.morale = clamp(driver.morale - 6, 0, 100);
-    return `Three grid places lost at the next round for ${driver.name}.`;
+    return `Three grid places lost at the next round for ${driver.name}.${pts}`;
   }
   if (penalty === 'points') {
     world.pointDeductions[driver.id] = (world.pointDeductions[driver.id] ?? 0) + 2;
@@ -257,22 +304,22 @@ function applyPenalty(world: World, incident: DeptIncident, penalty: DeptPenalty
     return `${driver.name} loses two championship points. The standings have changed.`;
   }
   if (penalty === 'dsq' || penalty === 'suspension') {
-    driver.penaltyPoints += 3;
+    const pts = givePoints(world, driver.id, 3);
     driver.morale = clamp(driver.morale - 12, 0, 100);
     team.morale = clamp(team.morale - 8, 0, 100);
     const entry = result?.classification.find((e) => e.driverId === driver.id) ?? null;
     if (penalty === 'suspension') {
       world.pendingDsq.push({ driverId: driver.id, teamId: driver.teamId, caseId: incident.id, year: incident.year, round: incident.round });
-      return `${driver.name} is suspended from the next round. The car will not be classified there.`;
+      return `${driver.name} is suspended from the next round. The car will not be classified there.${pts}`;
     }
     if (entry && result) {
       markResultDsq(world, result, driver.id);
       result.penalties.push(`${driver.name} disqualified after stewards' investigation`);
       recalculatePoints(world);
-      return `${driver.name} is disqualified from the round. The classification has been amended.`;
+      return `${driver.name} is disqualified from the round. The classification has been amended.${pts}`;
     }
     world.pendingDsq.push({ driverId: driver.id, teamId: driver.teamId, caseId: incident.id, year: incident.year, round: incident.round });
-    return `${driver.name} is disqualified. The decision applies at the next round the car enters.`;
+    return `${driver.name} is disqualified. The decision applies at the next round the car enters.${pts}`;
   }
   return `${label} recorded.`;
 }
@@ -447,7 +494,8 @@ function documentRefereeCalls(world: World, race: RaceState): number {
       incident: `${d.offence.replace('-', ' ')} on lap ${d.lap}. ${d.result}`,
       evidenceReviewed: refReviewed,
       evidenceLimits: refLimits,
-      regulations: ['F1 Sporting Regulations Art. 2.5 — on-track conduct'],
+      // Our own rule label. The game does not quote or invent FIA article numbers.
+      regulations: ['Game rulebook (model) — on-track conduct'],
       findings: [d.note],
       decision: decisionLine(penalty, d.result),
       penalty,
@@ -501,6 +549,9 @@ export function runStewardDepartment(world: World, race: RaceState, result: Race
     if (!offence) continue;
     if (ri.handled || ri.caseId) continue;
     if (dept.incidents.some((i) => i.year === world.year && i.round === race.round && i.description === ri.description)) continue;
+    // No double jeopardy: an incident the race referee already called (or sent to a full
+    // investigation) is not opened again here.
+    if (world.steward.decisions.some((d) => d.year === world.year && d.round === race.round && d.raceIncidentId === ri.id)) continue;
     const driverId = ri.cars[0];
     if (!driverId || !world.drivers.some((d) => d.id === driverId)) continue;
     const driver = getDriver(world, driverId);
@@ -509,7 +560,7 @@ export function runStewardDepartment(world: World, race: RaceState, result: Race
     const severity = severityOf(ri, offence);
     const guide = OFFENCE_GUIDE[offence];
     const incidentAgent = agentForOffence(dept, offence);
-    const evidence = buildEvidence(world, race, driverId, ri.lap, severity);
+    const evidence = buildEvidence(world, race, driverId, ri.lap, severity, ri.id);
     const evidenceAvailable = evidence.filter((e) => e.available).length;
     const recommended = recommendPenalty(world, offence, severity, evidence, driverId);
     const findings = [

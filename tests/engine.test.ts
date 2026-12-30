@@ -100,7 +100,10 @@ describe('race simulation', () => {
     const result = finalizeRace(world);
     expect(result).not.toBeNull();
     const entry = result!.classification.find((c) => c.driverId === leader.driverId)!;
-    expect(entry.penaltySeconds).toBe(10);
+    // The 10 s from Race Control is there. If the leader was also in a real reviewed incident,
+    // the referee adds its usual call, so the total can be higher in steps of 5 s.
+    expect(entry.penaltySeconds).toBeGreaterThanOrEqual(10);
+    expect((entry.penaltySeconds - 10) % 5).toBe(0);
     expect(world.decisions.some((d) => d.title.includes('Race Control penalty'))).toBe(true);
   });
 

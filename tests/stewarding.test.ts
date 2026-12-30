@@ -17,7 +17,10 @@ function runOneRace(world: World): void {
 
 function injectIncident(world: World, overrides: Partial<RaceIncident> = {}): void {
   const race = world.lastRace!;
-  const driver = world.drivers.find((d) => !d.retired)!;
+  // Use a car with a classification time, so the penalty has a real race time to change.
+  const result = world.results[world.results.length - 1];
+  const finisher = result?.classification.find((e) => e.status === 'Finished' && e.time != null);
+  const driver = (finisher ? world.drivers.find((d) => d.id === finisher.driverId) : world.drivers.find((d) => !d.retired))!;
   race.incidents.push({
     id: `test-${race.incidents.length}`,
     t: race.elapsed,
@@ -123,7 +126,7 @@ describe('stewarding department', () => {
     expect(doc.grandPrix).toBe(world.lastRace!.circuit.name);
     expect(doc.driver).toBe(world.drivers.find((d) => d.id === inc.driverId)!.name);
     expect(doc.evidenceReviewed.length).toBeGreaterThan(0);
-    expect(doc.regulations[0]).toContain('Art.');
+    expect(doc.regulations[0]).toContain('Game rulebook (model)');
     expect(doc.decision.length).toBeGreaterThan(10);
     expect(doc.decidedBy).toContain('Chief Steward');
     // Missing sources are listed as limits, and invented ones are not claimed as reviewed.
@@ -141,7 +144,10 @@ describe('stewarding department', () => {
     const inc = world.stewardDept.incidents[0];
     expect(inc.offence).toBe('track-limits');
     expect(inc.penalty).toBe('5s');
-    expect(world.timePenalties[inc.driverId]).toBeGreaterThanOrEqual(5);
+    // The time goes onto this round's classification, not onto the next race.
+    const entry = world.results[0].classification.find((e) => e.driverId === inc.driverId)!;
+    expect(entry.penaltySeconds).toBeGreaterThanOrEqual(5);
+    expect(world.timePenalties[inc.driverId]).toBeUndefined();
     expect(world.drivers.find((d) => d.id === inc.driverId)!.penaltyPoints).toBeGreaterThan(0);
   });
 
@@ -167,6 +173,8 @@ describe('stewarding department', () => {
     expect(res.awaiting).toBe(1);
     const inc = pendingForPlayer(world)[0];
     expect(inc).toBeTruthy();
+    const entry = world.results[0].classification.find((e) => e.driverId === inc.driverId)!;
+    const timeBefore = entry.time!;
     expect(inc.status).toBe('awaiting-player');
     expect(inc.penalty).toBeNull();
     expect(world.stewardDept.documents.some((d) => d.incidentId === inc.id)).toBe(false);
@@ -175,7 +183,8 @@ describe('stewarding department', () => {
     expect(inc.status).toBe('decided');
     expect(inc.penalty).toBe('5s');
     expect(inc.decidedBy).toBe('Chief Steward');
-    expect(world.timePenalties[inc.driverId]).toBe(5);
+    expect(entry.penaltySeconds).toBe(5);
+    expect(entry.time).toBeCloseTo(timeBefore + 5, 2);
     expect(pendingForPlayer(world).some((i) => i.id === inc.id)).toBe(false);
   });
 

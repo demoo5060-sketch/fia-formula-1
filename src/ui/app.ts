@@ -70,7 +70,7 @@ import {
   seasonIncome,
 } from '../engine/finance';
 import { formatLapTime } from '../engine/rng';
-import { inaccurateCalls, PENALTY_LABELS, repeatOffenders, RULEBOOK } from '../engine/stewards';
+import { inaccurateCalls, PENALTY_LABELS, repeatOffenders, RULEBOOK, RULEBOOK_MODEL_NOTE } from '../engine/stewards';
 import { decideIncident, pendingForPlayer, setCareerRole } from '../engine/stewarding';
 import { agentReview, CAREER_ROLES, OFFENCE_LABEL, PENALTY_TEXT, roleDecides } from '../engine/steward-dept';
 import { RaceView, esc } from './raceview';
@@ -2308,6 +2308,7 @@ export class App {
           <div class="eyebrow">Stewards' rulebook</div>
           <h1>Offences and usual penalties</h1>
           <p class="sub">Read this before you referee. A call that matches the usual penalty is scored correct. Keep the same penalty for the same offence.</p>
+          <p class="sub">${esc(RULEBOOK_MODEL_NOTE)} Every referee review starts from a real race incident.</p>
         </div>
         <div class="row wrap">
           <button class="btn ghost" data-action="nav" data-id="stewards">Your season log</button>
@@ -2321,6 +2322,7 @@ export class App {
             <div class="panel-body">
               <p class="small" style="margin:0 0 8px">${esc(r.rule)}</p>
               <div class="tiny dim">${esc(r.hint)}</div>
+              <div class="tiny ${r.live ? 'teal-text' : 'dim'}" style="margin-top:4px">${esc(r.liveNote)}</div>
               <div class="row wrap mt-8" style="gap:5px">
                 <span class="tiny dim">Also fair:</span>
                 ${r.reasonable.map((p) => `<span class="badge">${esc(PENALTY_LABELS[p])}</span>`).join('')}

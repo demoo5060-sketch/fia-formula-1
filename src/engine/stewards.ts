@@ -1,6 +1,8 @@
 import type {
   Driver,
+  IncidentType,
   RaceCar,
+  RaceIncident,
   RaceState,
   StewardCallType,
   StewardDecision,
@@ -12,7 +14,7 @@ import type {
   Team,
   World,
 } from './types';
-import { addNews, getDriver, getTeam, openCase, recalculatePoints, rngOf, saveRng } from './world';
+import { addNews, awardPenaltyPoints, getDriver, getTeam, openCase, recalculatePoints, rngOf, saveRng } from './world';
 import { Rng, clamp, uid } from './rng';
 import { buildTrack, turnNumberAt } from './track';
 
@@ -30,7 +32,14 @@ export interface StewardRule {
   letGoOk: boolean;
   rule: string;
   hint: string;
+  /** True when the race simulation can produce this incident from a real event. */
+  live: boolean;
+  /** Where the real incident comes from, or an honest note when it cannot happen yet. */
+  liveNote: string;
 }
+
+/** Shown with the rulebook so no player takes our rules for FIA regulations. */
+export const RULEBOOK_MODEL_NOTE = 'Game rulebook (model). These are our rules for this game, not FIA regulations.';
 
 export const PENALTY_LABELS: Record<StewardPenalty, string> = {
   nfa: 'No further action',
@@ -70,6 +79,8 @@ export const RULEBOOK: StewardRule[] = [
     letGoOk: false,
     rule: 'A driver who causes contact is penalised. If the other car retires, the penalty is heavier.',
     hint: 'Racing incident with no fault: let it go. Clear fault: 5s. Car forced out: 10s or more. A severe crash: points deduction or disqualification.',
+    live: true,
+    liveNote: 'Live event: two cars overlap on track and make contact.',
   },
   {
     id: 'track-limits',
@@ -80,6 +91,8 @@ export const RULEBOOK: StewardRule[] = [
     letGoOk: true,
     rule: 'A driver must keep one wheel inside the white line. Repeated abuse gains a time penalty.',
     hint: 'First or small offence: let it go or give a warning. Gain of time: 5s.',
+    live: true,
+    liveNote: 'Live event: all four wheels are outside the white line or a place is gained off track.',
   },
   {
     id: 'unsafe-release',
@@ -90,6 +103,8 @@ export const RULEBOOK: StewardRule[] = [
     letGoOk: false,
     rule: 'A car released into the path of another car is unsafe. The team is responsible.',
     hint: 'No contact: 5s. Contact or forced avoidance: 10s. A serious release: a points deduction is also fair.',
+    live: true,
+    liveNote: 'Live event: a car leaves its pit box into the path of a car in the pit lane.',
   },
   {
     id: 'blocking',
@@ -100,6 +115,8 @@ export const RULEBOOK: StewardRule[] = [
     letGoOk: false,
     rule: 'A driver must not move in reaction to another car and must leave a car width.',
     hint: 'Warning for a first light case. 5s for a clear block.',
+    live: false,
+    liveNote: 'Not produced by the current simulation. No blocking event exists yet.',
   },
   {
     id: 'jump-start',
@@ -110,6 +127,8 @@ export const RULEBOOK: StewardRule[] = [
     letGoOk: false,
     rule: 'A car that moves before the start signal receives a penalty.',
     hint: 'Usual call is a 5 second penalty.',
+    live: false,
+    liveNote: 'Not produced by the current simulation. Races start with no jump-start check.',
   },
   {
     id: 'yellow-flag',
@@ -120,6 +139,8 @@ export const RULEBOOK: StewardRule[] = [
     letGoOk: false,
     rule: 'Under yellow flags a driver must slow down and must not overtake. Abuse is heavily penalised.',
     hint: 'Usual call is a 10 second penalty. A serious breach: points deduction or disqualification.',
+    live: true,
+    liveNote: 'Live event: a driver keeps racing speed in a sector under yellow or double yellow.',
   },
   {
     id: 'blue-flag',
@@ -130,6 +151,8 @@ export const RULEBOOK: StewardRule[] = [
     letGoOk: false,
     rule: 'A lapped car must let a faster car through when blue flags are shown.',
     hint: 'Warning for a first case. 5s when the car holds up another car.',
+    live: false,
+    liveNote: 'Not produced by the current simulation. No blue flags are shown.',
   },
 ];
 
@@ -138,177 +161,81 @@ export function ruleFor(offence: StewardOffence): StewardRule {
 }
 
 export function emptyStewardState(): StewardState {
-  return { pending: null, nextLap: 3, decisions: [], correct: 0, wrong: 0, streak: 0, pressure: 0, complaints: 0 };
+  return { pending: null, nextLap: 3, decisions: [], correct: 0, wrong: 0, streak: 0, pressure: 0, complaints: 0, reviewedIds: [] };
 }
 
 /* ------------------------------------------------------------------ */
-/* Incident generation                                                 */
+/* Referee reviews from real race incidents                            */
 /* ------------------------------------------------------------------ */
 
-const OFFENCE_TYPE: Record<StewardOffence, 'collision' | 'track-limits' | 'procedural' | 'dangerous-driving'> = {
-  contact: 'collision',
+/** Race incident types that the referee reviews, and the rulebook entry for each. */
+export const REFEREE_OFFENCE: Partial<Record<IncidentType, StewardOffence>> = {
+  collision: 'contact',
   'track-limits': 'track-limits',
-  'unsafe-release': 'procedural',
-  blocking: 'dangerous-driving',
-  'jump-start': 'procedural',
-  'yellow-flag': 'dangerous-driving',
-  'blue-flag': 'dangerous-driving',
+  'unsafe-release': 'unsafe-release',
+  'yellow-flag': 'yellow-flag',
 };
 
-/** Create the next steward incident and pause the race on it. */
-export function createStewardIncident(world: World, race: RaceState, rng: Rng, forceOffence?: StewardOffence): StewardIncident | null {
-  const running = race.cars.filter((c) => c.status === 'running');
-  if (!running.length) return null;
+/**
+ * Turn a real race incident into a referee review and pause the race on it.
+ * The description, location, cars and severity come from the incident itself.
+ * Returns null when the incident type has no referee review, or when it was
+ * already reviewed.
+ */
+export function reviewRaceIncident(world: World, race: RaceState, raceIncidentId: string): StewardIncident | null {
   const st = world.steward;
-
-  const weights: [StewardOffence, number][] = [];
-  const twoCars = running.length >= 2;
-  weights.push(['contact', twoCars ? 4 : 0]);
-  weights.push(['track-limits', 3]);
-  weights.push(['unsafe-release', running.some((c) => c.stops > 0 || c.pitTimer > 0) ? 2 : 0]);
-  weights.push(['blocking', twoCars ? 2 : 0]);
-  weights.push(['jump-start', race.lap <= 2 ? 3 : 0]);
-  const neutral = race.flag === 'yellow' || race.flag === 'double-yellow' || race.flag === 'sc' || race.flag === 'vsc';
-  weights.push(['yellow-flag', neutral ? 6 : 0]);
-  weights.push(['blue-flag', 2]);
-
-  let offence: StewardOffence;
-  if (forceOffence) {
-    offence = forceOffence;
-  } else {
-    const total = weights.reduce((s, [, w]) => s + w, 0);
-    if (total <= 0) return null;
-    let roll = rng.next() * total;
-    offence = weights[0][0];
-    for (const [id, w] of weights) {
-      roll -= w;
-      if (roll <= 0) {
-        offence = id;
-        break;
-      }
-    }
-  }
-
-  const pickCar = (exclude?: string): RaceCar => {
-    const pool = running.filter((c) => c.driverId !== exclude);
-    return rng.pick(pool.length ? pool : running);
-  };
-
-  // Real location: the corner nearest the cars, and the closest pair on track.
+  if (!st) return null;
+  const inc: RaceIncident | undefined = race.incidents.find((x) => x.id === raceIncidentId);
+  if (!inc) return null;
+  const offence = REFEREE_OFFENCE[inc.type];
+  if (!offence) return null;
+  if (st.reviewedIds.includes(inc.id)) return null;
+  const culpritId = inc.cars[0];
+  if (!culpritId) return null;
   const geo = buildTrack(race.circuit);
-  const fracOf = (d: number): number => {
-    const f = d % 1;
-    return f < 0 ? f + 1 : f;
-  };
-  const ordered = [...running].sort((a, b) => b.distance - a.distance || a.grid - b.grid);
-  let pair: { behind: RaceCar; ahead: RaceCar; frac: number; gapSec: number } | null = null;
-  for (let i = 1; i < ordered.length; i++) {
-    const ahead = ordered[i - 1];
-    const behind = ordered[i];
-    const gapLaps = ahead.distance - behind.distance;
-    if (gapLaps < 0 || gapLaps > 0.05) continue;
-    const gapSec = gapLaps * (behind.lapMs / 1000);
-    if (!pair || gapSec < pair.gapSec) pair = { behind, ahead, frac: fracOf((ahead.distance + behind.distance) / 2), gapSec };
-  }
-  const closePair = pair && pair.gapSec < 5 ? pair : null;
-  let frac = closePair ? closePair.frac : fracOf(pickCar().distance);
-  let turn = turnNumberAt(geo, frac) || rng.int(1, Math.max(1, race.circuit.corners));
-  let culprit = pickCar();
-  let other: RaceCar | null = null;
-  let description = '';
-  let severity: StewardIncident['severity'] = 'medium';
-
-  if (offence === 'contact' || offence === 'blocking') {
-    if (!twoCars) return null;
-    // Use the two cars that are really closest on track, not two random cars.
-    if (closePair) {
-      culprit = closePair.behind;
-      other = closePair.ahead;
-    } else {
-      culprit = pickCar();
-      other = pickCar(culprit.driverId);
-    }
-    frac = closePair ? closePair.frac : fracOf(culprit.distance);
-    turn = turnNumberAt(geo, frac) || turn;
-    const a = getDriver(world, culprit.driverId);
-    const b = getDriver(world, other.driverId);
-    if (offence === 'contact') {
-      severity = rng.chance(0.35) ? 'high' : 'medium';
-      description = `${a.name} makes contact with ${b.name} at turn ${turn}. ${severity === 'high' ? 'The other car takes damage.' : 'Both cars stay on track.'}`;
-      other.damage = clamp(other.damage + (severity === 'high' ? rng.int(10, 25) : 3), 0, 100);
-      culprit.distance -= 0.004;
-    } else {
-      description = `${a.name} moves across on ${b.name} at turn ${turn} and blocks the pass.`;
-    }
-  } else if (offence === 'unsafe-release') {
-    const pitCars = running.filter((c) => c.stops > 0 || c.pitTimer > 0);
-    culprit = pitCars.length ? rng.pick(pitCars) : pickCar();
-    other = pickCar(culprit.driverId);
-    const a = getDriver(world, culprit.driverId);
-    const b = getDriver(world, other.driverId);
-    severity = rng.chance(0.4) ? 'high' : 'medium';
-    description = `${a.name} is released from the pits into the path of ${b.name}. ${severity === 'high' ? 'The cars make light contact.' : 'The other car takes avoiding action.'}`;
-  } else if (offence === 'track-limits') {
-    const a = getDriver(world, culprit.driverId);
-    severity = 'low';
-    description = `${a.name} runs wide at turn ${turn}. All four wheels are beyond the white line and time is gained.`;
-  } else if (offence === 'jump-start') {
-    const a = getDriver(world, culprit.driverId);
-    severity = 'low';
-    description = `${a.name} moves before the start signal. The car leaves its grid box early.`;
-  } else if (offence === 'yellow-flag') {
-    const a = getDriver(world, culprit.driverId);
-    severity = 'high';
-    description = `${a.name} does not slow down under yellow flags at turn ${turn}.`;
-  } else {
-    const a = getDriver(world, culprit.driverId);
-    other = pickCar(culprit.driverId);
-    const b = other ? getDriver(world, other.driverId) : null;
-    severity = 'medium';
-    description = b
-      ? `${a.name} holds up ${b.name} at turn ${turn} and ignores the blue flags.`
-      : `${a.name} ignores the blue flags at turn ${turn}.`;
-  }
-
-  if (offence !== 'contact' && offence !== 'blocking') {
-    frac = fracOf(culprit.distance);
-    turn = turnNumberAt(geo, frac) || turn;
-  }
+  st.reviewedIds.push(inc.id);
   const incident: StewardIncident = {
     id: uid('stwd'),
     year: world.year,
     round: race.round,
-    lap: Math.min(race.lap, race.totalLaps),
-    t: race.elapsed,
+    lap: inc.lap,
+    t: inc.t,
     offence,
-    culpritId: culprit.driverId,
-    otherId: other ? other.driverId : null,
-    turn: offence === 'jump-start' || offence === 'unsafe-release' ? null : turn,
-    frac,
-    lat: culprit.lat ?? 0,
-    description,
-    severity,
+    culpritId,
+    otherId: inc.cars[1] ?? null,
+    turn: inc.type === 'unsafe-release' ? null : turnNumberAt(geo, inc.frac) || null,
+    frac: inc.frac,
+    lat: inc.lat,
+    raceIncidentId: inc.id,
+    description: inc.description,
+    severity: inc.severity,
   };
-
   st.pending = incident;
   race.log.unshift({
     t: race.elapsed,
     lap: race.lap,
-    text: `STEWARDS: ${ruleFor(offence).name} involving ${getDriver(world, culprit.driverId).name}. The race is paused for the call.`,
+    text: `STEWARDS REVIEW: ${ruleFor(offence).name} — lap ${inc.lap}, ${inc.description} The race is paused for the call.`,
     kind: 'incident',
   });
   return incident;
 }
 
-/** Called from the race loop. Creates at most one pending incident at a time. */
-export function maybeSpawnStewardIncident(world: World, race: RaceState, rng: Rng): void {
+/**
+ * Called from the race loop. Sends the oldest real race incident that the referee
+ * has not reviewed yet. Never creates an incident and never uses a random roll.
+ */
+export function queueRefereeReview(world: World, race: RaceState): void {
   const st = world.steward;
   if (!st || st.pending) return;
   if (race.finalized || race.status !== 'running') return;
-  if (race.lap < st.nextLap) return;
-  if (!rng.chance(0.035)) return;
-  const incident = createStewardIncident(world, race, rng);
-  if (incident) st.nextLap = race.lap + rng.int(2, 4);
+  st.reviewedIds = st.reviewedIds ?? [];
+  // race.incidents is newest first, so walk it backwards for the oldest unreviewed incident.
+  for (let i = race.incidents.length - 1; i >= 0; i--) {
+    const inc = race.incidents[i];
+    if (!REFEREE_OFFENCE[inc.type]) continue;
+    if (st.reviewedIds.includes(inc.id)) continue;
+    if (reviewRaceIncident(world, race, inc.id)) return;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -319,6 +246,25 @@ export interface PenaltyEffect {
   result: string;
   reversible: boolean;
   undo: () => void;
+}
+
+/**
+ * Penalty points are our model: 2 for a time penalty, drive-through or stop-go,
+ * 3 for a disqualification, 1 for a grid drop and 0 for a warning.
+ * Award through this helper so an undo can restore the previous state.
+ */
+function awardWithUndo(world: World, d: Driver, points: number): { sanction: boolean; undoPoints: () => void } {
+  const prevPoints = d.penaltyPoints;
+  const prevGrid = world.gridPenalties[d.id];
+  const res = awardPenaltyPoints(world, d, points);
+  return {
+    sanction: res.sanction,
+    undoPoints: () => {
+      d.penaltyPoints = prevPoints;
+      if (prevGrid == null) delete world.gridPenalties[d.id];
+      else world.gridPenalties[d.id] = prevGrid;
+    },
+  };
 }
 
 function applyPenalty(world: World, race: RaceState, car: RaceCar, penalty: StewardPenalty): PenaltyEffect {
@@ -335,41 +281,68 @@ function applyPenalty(world: World, race: RaceState, car: RaceCar, penalty: Stew
   race.penaltiesIssued.push(`${d.name}: ${PENALTY_LABELS[penalty]}`);
 
   if (penalty === 'warning') {
-    d.penaltyPoints += 1;
-    log(`REPRIMAND: ${d.name} receives an official warning.`);
+    // A warning is a reprimand: no penalty points (model).
+    log(`REPRIMAND: ${d.name} receives an official warning. It carries no penalty points.`);
     return {
-      result: `${d.name} receives a warning.`,
+      result: `${d.name} receives a warning (no penalty points).`,
       reversible: false,
       undo: () => undefined,
     };
   }
-  if (penalty === '5s' || penalty === '10s' || penalty === 'drive-through' || penalty === 'stop-go') {
-    const secs = penalty === '5s' ? 5 : penalty === '10s' ? 10 : penalty === 'drive-through' ? 15 : 20;
+  if (penalty === '5s' || penalty === '10s') {
+    const secs = penalty === '5s' ? 5 : 10;
     car.penaltySeconds += secs;
-    d.penaltyPoints += secs >= 10 ? 2 : 1;
-    log(`PENALTY: ${d.name} receives a ${PENALTY_LABELS[penalty]} (${secs}s added to race time).`);
+    const pts = awardWithUndo(world, d, 2);
+    log(`PENALTY: ${d.name} receives a ${secs}-second time penalty.${pts.sanction ? ' Penalty point limit reached: back of grid at the next race.' : ''}`);
     return {
-      result: `${d.name}: ${PENALTY_LABELS[penalty]} applied (+${secs}s).`,
+      result: `${d.name}: ${secs}s time penalty applied${pts.sanction ? '. Penalty point limit reached: back of grid at the next race' : ''}.`,
       reversible: true,
       undo: () => {
         car.penaltySeconds = Math.max(0, car.penaltySeconds - secs);
-        d.penaltyPoints = Math.max(0, d.penaltyPoints - (secs >= 10 ? 2 : 1));
+        pts.undoPoints();
         car.penaltyNotes = (car.penaltyNotes ?? []).filter((n) => n !== tag);
-        log(`APPEAL UPHELD: ${PENALTY_LABELS[penalty]} for ${d.name} is removed.`);
+        log(`APPEAL UPHELD: the ${secs}s penalty for ${d.name} is removed.`);
+      },
+    };
+  }
+  if (penalty === 'drive-through' || penalty === 'stop-go') {
+    // Our model: a drive-through costs 18 s and a stop-go costs 22 s when the car serves it on track.
+    // A car that is not running (finished, retired or already excluded) cannot serve it, so it
+    // converts to a 20 s (drive-through) or 30 s (stop-go) time penalty. The conversion is our model.
+    const servedMs = penalty === 'drive-through' ? 18000 : 22000;
+    const converted = penalty === 'drive-through' ? 20 : 30;
+    const served = car.status === 'running';
+    const amount = served ? servedMs : converted;
+    if (served) car.lapMs += servedMs;
+    else car.penaltySeconds += converted;
+    const pts = awardWithUndo(world, d, 2);
+    const how = served
+      ? `served on track, about ${servedMs / 1000} s lost (model)`
+      : `converted to ${converted} s added to the race time because the car is not running (model)`;
+    log(`PENALTY: ${d.name} receives a ${PENALTY_LABELS[penalty].toLowerCase()}, ${how}.${pts.sanction ? ' Penalty point limit reached: back of grid at the next race.' : ''}`);
+    return {
+      result: `${d.name}: ${PENALTY_LABELS[penalty]}, ${how}${pts.sanction ? '. Penalty point limit reached: back of grid at the next race' : ''}.`,
+      reversible: true,
+      undo: () => {
+        if (served) car.lapMs = Math.max(1000, car.lapMs - servedMs);
+        else car.penaltySeconds = Math.max(0, car.penaltySeconds - converted);
+        pts.undoPoints();
+        car.penaltyNotes = (car.penaltyNotes ?? []).filter((n) => n !== tag);
+        log(`APPEAL UPHELD: the ${PENALTY_LABELS[penalty].toLowerCase()} for ${d.name} is removed.`);
       },
     };
   }
   if (penalty === 'grid-drop') {
     const drop = 3;
     world.gridPenalties[car.driverId] = (world.gridPenalties[car.driverId] ?? 0) + drop;
-    d.penaltyPoints += 1;
+    const pts = awardWithUndo(world, d, 1);
     log(`GRID PENALTY: ${d.name} must drop ${drop} places at the next race.`);
     return {
       result: `${d.name}: ${drop}-place grid drop for the next race.`,
       reversible: true,
       undo: () => {
         world.gridPenalties[car.driverId] = Math.max(0, (world.gridPenalties[car.driverId] ?? 0) - drop);
-        d.penaltyPoints = Math.max(0, d.penaltyPoints - 1);
+        pts.undoPoints();
         car.penaltyNotes = (car.penaltyNotes ?? []).filter((n) => n !== tag);
       },
     };
@@ -395,15 +368,17 @@ function applyPenalty(world: World, race: RaceState, car: RaceCar, penalty: Stew
   const before = car.status;
   car.status = 'dsq';
   car.finishTime = null;
-  log(`DISQUALIFIED: ${d.name} is excluded from the session.`);
+  const pts = awardWithUndo(world, d, 3);
+  log(`DISQUALIFIED: ${d.name} is excluded from the session.${pts.sanction ? ' Penalty point limit reached: back of grid at the next race.' : ''}`);
   return {
     result: `${d.name} is disqualified.`,
     reversible: true,
     undo: () => {
       if (before === 'running' || before === 'finished') {
-        car.status = 'running';
+        car.status = before;
         car.finishTime = null;
       }
+      pts.undoPoints();
       car.penaltyNotes = (car.penaltyNotes ?? []).filter((n) => n !== tag);
     },
   };
@@ -420,7 +395,15 @@ export interface StewardCallResult {
   tone: 'good' | 'bad' | 'info';
 }
 
-const CASE_FOR_OFFENCE: Record<StewardOffence, 'collision' | 'track-limits' | 'procedural' | 'dangerous-driving'> = OFFENCE_TYPE;
+const CASE_FOR_OFFENCE: Record<StewardOffence, 'collision' | 'track-limits' | 'procedural' | 'dangerous-driving'> = {
+  contact: 'collision',
+  'track-limits': 'track-limits',
+  'unsafe-release': 'procedural',
+  blocking: 'dangerous-driving',
+  'jump-start': 'procedural',
+  'yellow-flag': 'dangerous-driving',
+  'blue-flag': 'dangerous-driving',
+};
 
 /**
  * Make the player's call on the pending incident.
@@ -571,6 +554,7 @@ export function decideStewardCall(world: World, call: StewardCallType, penalty?:
     reputationDelta,
     note,
     at: Date.now(),
+    raceIncidentId: inc.raceIncidentId ?? null,
   };
   st.decisions.unshift(decision);
   if (st.decisions.length > 400) st.decisions.length = 400;
@@ -609,6 +593,13 @@ export function autoResolveSteward(world: World): void {
   if (!st || !inc) return;
   const rule = ruleFor(inc.offence);
   const car = race?.cars.find((c) => c.driverId === inc.culpritId) ?? null;
+  // The real incident is now handled by the referee, so the department does not open it again.
+  // This avoids two penalties for one event in AI-only races.
+  const linked = inc.raceIncidentId ? race?.incidents.find((ri) => ri.id === inc.raceIncidentId) : undefined;
+  if (linked) {
+    linked.handled = true;
+    linked.caseId = linked.caseId ?? 'referee-auto';
+  }
   if (race && car && !rule.letGoOk) applyPenalty(world, race, car, rule.usual);
   if (race) {
     race.log.unshift({

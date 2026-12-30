@@ -273,8 +273,15 @@ export const DEFAULT_REGULATIONS: Regulation[] = [
   {
     id: 'trackLimits', category: 'Sporting', name: 'Track Limits Enforcement',
     value: 60, min: 0, max: 100, step: 5, unit: '%',
-    description: 'How strictly Race Control polices cars leaving the white lines.',
-    effect: 'Higher values produce more track-limit notes and penalties but fewer contested laps.',
+    description: 'Our model of how strictly the stewards police cars that leave the white lines at a corner.',
+    effect: 'Higher values lower the number of four-wheel-off episodes that makes a repeated offence: 2 at 75 % or more, 3 at 45 % or more, else 4.',
+  },
+  {
+    id: 'pointsSystem', category: 'Sporting', name: 'Championship Points System',
+    value: 0, min: 0, max: 2, step: 1, unit: 'system',
+    labels: ['25-18-15-12-10-8-6-4-2-1 + fastest lap point (2010-2026 scale)', '10-8-6-5-4-3-2-1, no fastest lap point (2003-2009 scale)', '10-6-4-3-2-1, no fastest lap point (1991-2002 scale)'],
+    description: 'Our model of the points scale for the drivers and constructors championships.',
+    effect: 'Scores every result this season again at once. The fastest-lap point exists only in the first scale, for a car in the top ten.',
   },
   {
     id: 'drsZones', category: 'Sporting', name: 'DRS Zones per Circuit',
@@ -303,8 +310,8 @@ export const DEFAULT_REGULATIONS: Regulation[] = [
   {
     id: 'safetyCarThreshold', category: 'Safety', name: 'Safety Car Deployment',
     value: 50, min: 0, max: 100, step: 5, unit: '%',
-    description: 'How readily Race Control sends the safety car for an incident.',
-    effect: 'Higher values neutralise races more often and compress the field.',
+    description: 'Our model of when a car stopped on the racing surface brings out the Safety Car instead of a local double yellow.',
+    effect: 'At 50 % or more, a car stopped on the racing surface brings out the Safety Car. Below 50 %, the sector gets a double yellow instead. A stopped car off the racing surface always gets a local yellow.',
   },
   {
     id: 'penaltyPoints', category: 'Penalty', name: 'Penalty Point Threshold',

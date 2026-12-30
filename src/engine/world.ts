@@ -55,7 +55,24 @@ import {
 } from './finance';
 
 export const POINTS = [25, 18, 15, 12, 10, 8, 6, 4, 2, 1];
-export const WORLD_VERSION = 1;
+/**
+ * Points scales. Index matches the `pointsSystem` regulation value.
+ * These are our model of each era's scale: 0 = 2010-2026 scale with a
+ * fastest-lap point for the top ten, 1 = 2003-2009, 2 = 1991-2002.
+ */
+export const POINTS_SYSTEMS: { points: number[]; fastestLapPoint: boolean; label: string }[] = [
+  { points: [25, 18, 15, 12, 10, 8, 6, 4, 2, 1], fastestLapPoint: true, label: '25-18-15-12-10-8-6-4-2-1 + fastest lap point (2010-2026 scale)' },
+  { points: [10, 8, 6, 5, 4, 3, 2, 1], fastestLapPoint: false, label: '10-8-6-5-4-3-2-1, no fastest lap point (2003-2009 scale)' },
+  { points: [10, 6, 4, 3, 2, 1], fastestLapPoint: false, label: '10-6-4-3-2-1, no fastest lap point (1992-2002 scale)' },
+];
+export const WORLD_VERSION = 2;
+
+/** The points scale in force for this world. */
+export function pointsSystemOf(world: World): { value: number; points: number[]; fastestLapPoint: boolean; label: string } {
+  const raw = world.regulations?.find((r) => r.id === 'pointsSystem')?.value ?? 0;
+  const value = clamp(Math.round(raw), 0, POINTS_SYSTEMS.length - 1);
+  return { value, ...POINTS_SYSTEMS[value] };
+}
 
 export interface CreateOptions {
   mode: Mode;
@@ -126,8 +143,15 @@ export function logFinance(world: World, label: string, amount: number, category
   if (world.financeLog.length > 200) world.financeLog.length = 200;
 }
 
-export function pointsFor(position: number): number {
-  return position >= 1 && position <= POINTS.length ? POINTS[position - 1] : 0;
+/** Points for a finishing position under a points scale (0 = current scale). */
+export function pointsFor(position: number, systemValue = 0): number {
+  const sys = POINTS_SYSTEMS[clamp(Math.round(systemValue), 0, POINTS_SYSTEMS.length - 1)];
+  return position >= 1 && position <= sys.points.length ? sys.points[position - 1] : 0;
+}
+
+/** The fastest-lap bonus in this scale (0 when the scale has no bonus). */
+export function fastestLapBonus(systemValue = 0): number {
+  return POINTS_SYSTEMS[clamp(Math.round(systemValue), 0, POINTS_SYSTEMS.length - 1)].fastestLapPoint ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -203,7 +227,7 @@ export function createWorld(opts: CreateOptions): World {
       auditsLeft: 1,
       paidRound: null,
     },
-    steward: { pending: null, nextLap: 3, decisions: [], correct: 0, wrong: 0, streak: 0, pressure: 0, complaints: 0 },
+    steward: { pending: null, nextLap: 3, decisions: [], correct: 0, wrong: 0, streak: 0, pressure: 0, complaints: 0, reviewedIds: [] },
     stewardDept: createStewardDept(),
     camera: defaultCamera(),
   };
@@ -616,13 +640,20 @@ export function releaseContract(world: World, contractId: string): { ok: boolean
   return { ok: true, message: `Contract ended. Exit clause: $${fee.toFixed(1)}M.` };
 }
 
-/** Reorder a result so every DSQ car sits below all classified cars. */
-export function reorderClassification(result: RaceResult): void {
+/** Reorder a result so every DSQ car sits below all classified cars. Uses the world's points scale when given. */
+export function reorderClassification(result: RaceResult, world?: World | null): void {
+  const systemValue = world ? pointsSystemOf(world).value : 0;
+  const flBonus = fastestLapBonus(systemValue);
   const kept = result.classification.filter((e) => !e.dsq);
   const dsq = result.classification.filter((e) => e.dsq);
-  const ordered = [...kept, ...dsq];
-  const winner = ordered.find((e) => !e.dsq && e.status === 'Finished') ?? null;
-  const winnerTime = winner?.time ?? null;
+  const ordered = [...kept, ...dsq].sort((a, b) => {
+    // Classified cars by time (cars with a time first), then DSQ at the bottom.
+    if (a.dsq !== b.dsq) return a.dsq ? 1 : -1;
+    const at = a.status === 'Finished' && a.time != null ? a.time : Number.POSITIVE_INFINITY;
+    const bt = b.status === 'Finished' && b.time != null ? b.time : Number.POSITIVE_INFINITY;
+    if (at !== bt) return at - bt;
+    return a.position - b.position;
+  });
   ordered.forEach((e, i) => {
     e.position = i + 1;
     if (e.dsq) {
@@ -633,11 +664,17 @@ export function reorderClassification(result: RaceResult): void {
       return;
     }
     if (e.status === 'Finished') {
-      e.points = pointsFor(i + 1) + (e.fastestLap && i < 10 ? 1 : 0);
-      if (i === 0) e.gap = 'WINNER';
-      else if (e.time != null && winnerTime != null) e.gap = `+${(e.time - winnerTime).toFixed(3)}`;
+      e.points = pointsFor(i + 1, systemValue) + (e.fastestLap && i < 10 ? flBonus : 0);
     } else {
       e.points = 0;
+    }
+  });
+  const winner = ordered.find((e) => e.status === 'Finished' && e.time != null) ?? null;
+  const winnerTime = winner?.time ?? null;
+  ordered.forEach((e, i) => {
+    if (e.dsq) return;
+    if (e.status === 'Finished' && e.time != null) {
+      e.gap = winner === e ? 'WINNER' : winnerTime != null ? `+${(e.time - winnerTime).toFixed(3)}` : e.gap;
     }
   });
   result.classification = ordered;
@@ -647,7 +684,56 @@ export function reorderClassification(result: RaceResult): void {
       if (fl) fl.fastestLap = false;
       result.fastestLapDriverId = null;
     }
+    // The fastest-lap flag shows the fastest lap of the race for a classified car in the top ten.
+    for (const e of ordered) {
+      e.fastestLap = !e.dsq && e.status === 'Finished' && e.position <= 10 && e.driverId === result.fastestLapDriverId;
+    }
+  } else {
+    for (const e of ordered) e.fastestLap = false;
   }
+}
+
+/**
+ * Add a time penalty to a driver. If the round result exists and the car has a
+ * classification time, the time is added to that result and the order is
+ * recalculated. Otherwise the seconds carry to the next race.
+ */
+export function addRaceTimePenalty(world: World, driverId: string, secs: number, result?: RaceResult | null): { applied: 'result' | 'next-race' | 'none'; text: string } {
+  const entry = result?.classification.find((e) => e.driverId === driverId) ?? null;
+  if (result && entry) {
+    if (entry.dsq) return { applied: 'none', text: 'The car is already disqualified. No time is added.' };
+    if (entry.time != null) {
+      entry.time = round2(entry.time + secs);
+      entry.penaltySeconds = round2(entry.penaltySeconds + secs);
+      reorderClassification(result, world);
+      recalculatePoints(world);
+      return { applied: 'result', text: `${secs} seconds added to the ${result.circuitName} race time.` };
+    }
+  }
+  world.timePenalties[driverId] = round2((world.timePenalties[driverId] ?? 0) + secs);
+  return { applied: 'next-race', text: `${secs} seconds added to the next race time.` };
+}
+
+/** Add penalty points. When the threshold is reached the driver gets an automatic back-of-grid penalty. */
+export function awardPenaltyPoints(world: World, driver: Driver, points: number): { total: number; sanction: boolean } {
+  if (points > 0) driver.penaltyPoints += points;
+  const threshold = world.regulations.find((r) => r.id === 'penaltyPoints')?.value ?? 12;
+  if (driver.penaltyPoints >= threshold) {
+    driver.penaltyPoints = 0;
+    world.gridPenalties[driver.id] = (world.gridPenalties[driver.id] ?? 0) + 10;
+    addNews(world, `${driver.name} reaches penalty point limit`, `${driver.name} collected ${threshold} penalty points. An automatic back-of-grid penalty applies at the next race.`, 'bad');
+    return { total: threshold, sanction: true };
+  }
+  return { total: driver.penaltyPoints, sanction: false };
+}
+
+/** Score every result of the current season again (for example after a points system change). */
+export function rescoreResults(world: World): void {
+  for (const result of world.results) {
+    if (result.year !== world.year) continue;
+    reorderClassification(result, world);
+  }
+  recalculatePoints(world);
 }
 
 /** Keep the positions of the saved race cars in step with a result change. */
@@ -683,7 +769,7 @@ export function markResultDsq(world: World, result: RaceResult, driverId: string
       updateSavedRacePositions(lastRace);
     }
   }
-  reorderClassification(result);
+  reorderClassification(result, world);
   return newly;
 }
 
@@ -772,6 +858,10 @@ export function setRegulation(world: World, regulationId: string, value: number)
       else t.morale = clamp(t.morale + 3, 0, 100);
     }
     world.publicOpinion = clamp(world.publicOpinion + (next < 135 ? 3 : -2), 0, 100);
+  }
+  if (reg.id === 'pointsSystem') {
+    // The points scale applies to every result of this season at once.
+    rescoreResults(world);
   }
   if (reg.id === 'trackLimits' && next > 80) world.publicOpinion = clamp(world.publicOpinion - 2, 0, 100);
   if (reg.id === 'minWeight' && next < 780) {
@@ -1044,14 +1134,7 @@ export function decideCase(world: World, caseId: string, outcome: CaseOutcome): 
   }
 
   // Penalty point threshold reached -> automatic grid penalty.
-  if (mainDriver) {
-    const threshold = world.regulations.find((r) => r.id === 'penaltyPoints')?.value ?? 12;
-    if (mainDriver.penaltyPoints >= threshold) {
-      mainDriver.penaltyPoints = 0;
-      world.gridPenalties[mainDriver.id] = (world.gridPenalties[mainDriver.id] ?? 0) + 10;
-      addNews(world, `${mainDriver.name} reaches penalty point limit`, `${mainDriver.name} collected ${threshold} penalty points. An automatic back-of-grid penalty applies at the next race.`, 'bad');
-    }
-  }
+  if (mainDriver) awardPenaltyPoints(world, mainDriver, 0);
 
   world.decisions.unshift({
     id: uid('dec'),

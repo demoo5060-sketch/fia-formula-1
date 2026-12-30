@@ -14,6 +14,7 @@ import type {
 } from './types';
 import { addNews, getDriver, getTeam, openCase, recalculatePoints, rngOf, saveRng } from './world';
 import { Rng, clamp, uid } from './rng';
+import { buildTrack, turnNumberAt } from './track';
 
 /* ------------------------------------------------------------------ */
 /* Rulebook                                                            */
@@ -193,7 +194,25 @@ export function createStewardIncident(world: World, race: RaceState, rng: Rng, f
     return rng.pick(pool.length ? pool : running);
   };
 
-  const turn = rng.int(1, Math.max(1, race.circuit.corners));
+  // Real location: the corner nearest the cars, and the closest pair on track.
+  const geo = buildTrack(race.circuit);
+  const fracOf = (d: number): number => {
+    const f = d % 1;
+    return f < 0 ? f + 1 : f;
+  };
+  const ordered = [...running].sort((a, b) => b.distance - a.distance || a.grid - b.grid);
+  let pair: { behind: RaceCar; ahead: RaceCar; frac: number; gapSec: number } | null = null;
+  for (let i = 1; i < ordered.length; i++) {
+    const ahead = ordered[i - 1];
+    const behind = ordered[i];
+    const gapLaps = ahead.distance - behind.distance;
+    if (gapLaps < 0 || gapLaps > 0.05) continue;
+    const gapSec = gapLaps * (behind.lapMs / 1000);
+    if (!pair || gapSec < pair.gapSec) pair = { behind, ahead, frac: fracOf((ahead.distance + behind.distance) / 2), gapSec };
+  }
+  const closePair = pair && pair.gapSec < 5 ? pair : null;
+  let frac = closePair ? closePair.frac : fracOf(pickCar().distance);
+  let turn = turnNumberAt(geo, frac) || rng.int(1, Math.max(1, race.circuit.corners));
   let culprit = pickCar();
   let other: RaceCar | null = null;
   let description = '';
@@ -201,8 +220,16 @@ export function createStewardIncident(world: World, race: RaceState, rng: Rng, f
 
   if (offence === 'contact' || offence === 'blocking') {
     if (!twoCars) return null;
-    culprit = pickCar();
-    other = pickCar(culprit.driverId);
+    // Use the two cars that are really closest on track, not two random cars.
+    if (closePair) {
+      culprit = closePair.behind;
+      other = closePair.ahead;
+    } else {
+      culprit = pickCar();
+      other = pickCar(culprit.driverId);
+    }
+    frac = closePair ? closePair.frac : fracOf(culprit.distance);
+    turn = turnNumberAt(geo, frac) || turn;
     const a = getDriver(world, culprit.driverId);
     const b = getDriver(world, other.driverId);
     if (offence === 'contact') {
@@ -243,7 +270,10 @@ export function createStewardIncident(world: World, race: RaceState, rng: Rng, f
       : `${a.name} ignores the blue flags at turn ${turn}.`;
   }
 
-  const frac = clamp(culprit.distance % 1, 0, 0.999);
+  if (offence !== 'contact' && offence !== 'blocking') {
+    frac = fracOf(culprit.distance);
+    turn = turnNumberAt(geo, frac) || turn;
+  }
   const incident: StewardIncident = {
     id: uid('stwd'),
     year: world.year,
@@ -255,6 +285,7 @@ export function createStewardIncident(world: World, race: RaceState, rng: Rng, f
     otherId: other ? other.driverId : null,
     turn: offence === 'jump-start' || offence === 'unsafe-release' ? null : turn,
     frac,
+    lat: culprit.lat ?? 0,
     description,
     severity,
   };

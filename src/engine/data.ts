@@ -335,8 +335,19 @@ export function cloneRegulations(): Regulation[] {
 /* Drivers                                                             */
 /* ------------------------------------------------------------------ */
 
+/** A race number not used by another driver. Numbers are 2-99 in this fictional grid. */
+export function pickRaceNumber(used: Set<number>, rng: Rng): number {
+  for (let i = 0; i < 200; i++) {
+    const n = rng.int(2, 99);
+    if (!used.has(n)) return n;
+  }
+  for (let n = 2; n <= 99; n++) if (!used.has(n)) return n;
+  return 99;
+}
+
 export function buildDrivers(rng: Rng, teams: Team[], year: number): Driver[] {
   const drivers: Driver[] = [];
+  const usedNumbers = new Set<number>();
   const pool = teams.flatMap((t, i) => [
     { teamId: t.id, quality: 100 - i * 3 },
     { teamId: t.id, quality: 90 - i * 3 },
@@ -350,10 +361,13 @@ export function buildDrivers(rng: Rng, teams: Team[], year: number): Driver[] {
     const base = pool[i].quality + rng.int(-6, 5);
     const age = i < 4 ? rng.int(24, 31) : rng.int(21, 36);
     const rookie = age <= 22 && rng.chance(0.5);
+    const number = pickRaceNumber(usedNumbers, rng);
+    usedNumbers.add(number);
     drivers.push({
       id: `drv_${i + 1}`,
       name,
       code: driverCode(name, rng),
+      number,
       teamId: pool[i].teamId,
       age,
       country: rng.pick(COUNTRIES),

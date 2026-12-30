@@ -28,8 +28,10 @@ import {
   departmentPerformance,
   driverCode,
   personName,
+  pickRaceNumber,
   TEAM_TEMPLATES,
 } from './data';
+import { defaultCamera } from './camera';
 import { Rng, clamp, round2, uid } from './rng';
 import { createStewardDept } from './steward-dept';
 import {
@@ -203,6 +205,7 @@ export function createWorld(opts: CreateOptions): World {
     },
     steward: { pending: null, nextLap: 3, decisions: [], correct: 0, wrong: 0, streak: 0, pressure: 0, complaints: 0 },
     stewardDept: createStewardDept(),
+    camera: defaultCamera(),
   };
 
   addNews(
@@ -1269,10 +1272,12 @@ export function advanceSeason(world: World): { ok: boolean; message: string; sum
       // No free agent left: generate a rookie to fill the seat.
       const name = personName(rng);
       const base = rng.int(68, 84);
+      const rookieNumber = pickRaceNumber(new Set(world.drivers.map((d) => d.number)), rng);
       const rookie: Driver = {
         id: uid('drv'),
         name,
         code: driverCode(name, rng),
+        number: rookieNumber,
         teamId: team.id,
         age: rng.int(18, 22),
         country: rng.pick(['Italy', 'France', 'Germany', 'UK', 'Spain', 'Brazil', 'Japan', 'Finland', 'USA']),

@@ -264,7 +264,7 @@ describe('weather, flags and pit stops', () => {
     expect(controlInfo(world, race).affected).toEqual([]);
     const lappedDriver = world.drivers.find((d) => d.id === lapped.driverId)!;
     race.incidents.push({
-      id: 'inc-yellow', t: race.elapsed, lap: 3, type: 'collision', cars: [lapped.driverId],
+      id: 'inc-yellow', t: race.elapsed, lap: 3, type: 'collision', cars: [lapped.driverId], frac: 0.4, lat: 0,
       description: 'Test contact.', severity: 'medium', recommended: '5s', handled: false, caseId: null,
     });
     race.flag = 'yellow';

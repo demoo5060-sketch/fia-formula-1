@@ -1,7 +1,18 @@
-import type { Flag, RaceCar, RaceState, StewardIncident, StewardPenalty, Tyre, World } from '../engine/types';
+import type {
+  CameraMode,
+  CameraPrefs,
+  Flag,
+  RaceCar,
+  RaceState,
+  StewardIncident,
+  StewardPenalty,
+  Tyre,
+  World,
+} from '../engine/types';
 import {
   endRaceNow,
   finalizeRace,
+  lapFractionOf,
   openCaseFromIncident,
   racePenalty,
   restartRace,
@@ -18,7 +29,7 @@ import {
   ruleFor,
 } from '../engine/stewards';
 import { TYRE_COLORS, TYRE_LABELS } from '../engine/data';
-import { formatGap, formatLapTime } from '../engine/rng';
+import { clamp, formatGap, formatLapTime } from '../engine/rng';
 import {
   buildIntelFeed,
   carTelemetry,
@@ -33,6 +44,35 @@ import {
   tyreInfo,
   weatherInfo,
 } from '../engine/raceintel';
+import { buildTrack, trackLimitState, wheelNames, type TrackGeo } from '../engine/track';
+import {
+  CAMERA_MODES,
+  CAMERA_DISTANCE_MAX,
+  CAMERA_DISTANCE_MIN,
+  CAMERA_SMOOTH_MAX,
+  CAMERA_SMOOTH_MIN,
+  CAMERA_SPEED_MAX,
+  CAMERA_SPEED_MIN,
+  CAMERA_ZOOM_MAX,
+  CAMERA_ZOOM_MIN,
+  defaultCamera,
+  modeInfo,
+  normaliseCamera,
+  resolveCamera,
+  shouldAutoSwitch,
+  smoothFocus,
+  type CamCar,
+  type CameraView,
+} from '../engine/camera';
+import {
+  REPLAY_SPEEDS,
+  replayMarkers,
+  replayRange,
+  replayStatesAt,
+  replayWindow,
+} from '../engine/replay';
+import { drawF1Car, inkOn, teamAccent } from './carrender';
+import { buildScreenTrack, drawTrack, screenPointAt, type ScreenTrack } from './trackrender';
 import { audio } from './audio';
 
 type IntelTab = 'feed' | 'track' | 'car' | 'tyres' | 'pit' | 'control' | 'weather';
@@ -53,6 +93,19 @@ const FLAG_META: Record<Flag, { label: string; cls: string }> = {
   red: { label: 'RED FLAG · SESSION STOPPED', cls: 'red' },
 };
 
+/** One car in the current view: live racing or a recorded replay frame. */
+interface FrameCar {
+  id: string;
+  distance: number;
+  lat: number;
+  yaw: number;
+  status: string;
+  /** Lap fraction 0-1 used for drawing. */
+  frac: number;
+  /** True for recorded frames. */
+  replay: boolean;
+}
+
 export class RaceView {
   private root: HTMLElement;
   private world: World;
@@ -65,25 +118,51 @@ export class RaceView {
   private lastDom = 0;
   private paused = false;
   private destroyed = false;
-  private geometry: { pts: [number, number][]; cum: number[]; total: number; width: number; height: number } | null = null;
-  private geometryKey = '';
+  private trackGeo: TrackGeo;
+  private screenTrack: ScreenTrack | null = null;
+  private screenKey = '';
   private rain: { x: number; y: number; len: number; sp: number }[] = [];
   private lastIncidentCount = -1;
   private lastLogCount = -1;
   private padPrev: boolean[] = [];
   private padTimer = 0;
   private stewardIncident: StewardIncident | null = null;
-  private stewardOpenedAt = 0;
   private stewardTimer: number | null = null;
-  private stewardGeo: { pts: [number, number][]; cum: number[]; total: number } | null = null;
+  private stewardScreen: ScreenTrack | null = null;
+  private stewardScreenKey = '';
+  private stewardReplayT = 0;
+  private stewardPlaying = true;
+  private stewardLastT = 0;
   private intelTab: IntelTab = 'feed';
   /** Details the player opened, kept open across live updates. */
   private intelOpen = new Set<string>();
   private intelDriver: string | null = null;
   private intelCorner = 1;
   private intelLast = 0;
-  private zoom = 1;
-  private followId: string | null = null;
+
+  /* Camera */
+  private cam: CameraPrefs;
+  private camView: CameraView;
+  private camFrac = 0;
+  private camLat = 0;
+  private camZoomS = 1;
+  private camInit = false;
+  private camSnap = true;
+  private camPanelOpen = false;
+  private panX = 0;
+  private panY = 0;
+  private pointers = new Map<number, { x: number; y: number }>();
+  private dragging = false;
+  private pinchDist = 0;
+  private incidentSeen: string | null = null;
+  private wheelSaveTimer: number | null = null;
+
+  /* Replay */
+  private replayOn = false;
+  private replayT = 0;
+  private replayPlaying = false;
+  private replaySpeed = 1;
+
   private onKey = (e: KeyboardEvent) => this.handleKey(e);
 
   constructor(root: HTMLElement, world: World, cb: RaceViewCallbacks) {
@@ -92,9 +171,16 @@ export class RaceView {
     this.cb = cb;
     if (!world.lastRace) throw new Error('No active race');
     this.race = world.lastRace;
+    this.trackGeo = buildTrack(this.race.circuit);
+    this.cam = normaliseCamera(world.camera);
+    this.world.camera = this.cam;
+    this.incidentSeen = this.race.incidents[0]?.id ?? null;
+    this.camView = resolveCamera(this.cam, this.race);
     this.build();
     this.attachEvents();
     this.resizeCanvas();
+    this.syncCamUi();
+    this.updateReplayBar();
     window.scrollTo(0, 0);
     this.lastFrame = performance.now();
     audio.startEngine();
@@ -108,7 +194,11 @@ export class RaceView {
 
   private build(): void {
     const race = this.race;
-    const round = this.world.calendar.find((r) => r.round === race.round);
+    const targets = this.race.cars
+      .map((c) => ({ c, d: getDriver(this.world, c.driverId) }))
+      .sort((a, b) => a.c.grid - b.c.grid)
+      .map(({ c, d }) => `<option value="${c.driverId}">#${d.number} ${esc(d.code)} · ${esc(d.name)}</option>`)
+      .join('');
     this.root.innerHTML = `
       <div class="race-shell">
         <div class="race-top">
@@ -120,7 +210,7 @@ export class RaceView {
             <div class="r1">${esc(race.circuit.name)}</div>
             <div class="r2">${esc(this.world.year)} · Round ${race.round} · ${esc(race.circuit.country)}</div>
           </div>
-          <div class="race-live">LIVE</div>
+          <div class="race-live" id="race-live">LIVE</div>
           <div class="spacer"></div>
           <div class="row small">
             <span class="badge" id="race-lap">LAP 1/${race.totalLaps}</span>
@@ -144,15 +234,86 @@ export class RaceView {
               <div class="flag-box" style="color:var(--yellow)"><span id="sc-state">LIVE</span></div>
               <div class="flag-box" style="color:var(--muted)" id="leader-box">LEADER —</div>
               <div class="row" style="gap:4px;margin-left:auto">
+                <button class="btn ghost small" data-r-action="cam-panel" id="cam-btn" title="Camera modes and settings">CAMERA</button>
+                <button class="btn ghost small" data-r-action="replay-toggle" id="replay-btn" title="Watch the recorded race">REPLAY</button>
                 <button class="btn ghost small" data-r-action="zoom" data-id="out" title="Zoom out">−</button>
                 <button class="btn ghost small" data-r-action="zoom" data-id="in" title="Zoom in">+</button>
                 <button class="btn ghost small" data-r-action="zoom" data-id="follow" id="follow-btn" title="Follow the selected car">FOLLOW</button>
               </div>
             </div>
+
+            <div class="cam-panel" id="cam-panel" hidden>
+              <div class="row between wrap">
+                <b class="small">Camera</b>
+                <button class="btn ghost small" data-r-action="cam-panel">Close</button>
+              </div>
+              <div class="tiny dim mt-8">MODE</div>
+              <div class="chips" id="cam-modes">
+                ${CAMERA_MODES.map((m) => `<button class="chip" data-r-action="cam-mode" data-id="${m.id}">${esc(m.label)}</button>`).join('')}
+              </div>
+              <div class="tiny dim" id="cam-help">${esc(modeInfo(this.cam.mode).help)}</div>
+              <div class="cam-grid mt-8">
+                <label class="cam-field"><span>Follow target</span>
+                  <select id="cam-target" aria-label="Camera follow target"><option value="">Race leader</option>${targets}</select>
+                </label>
+                <div class="cam-field"><span>Sector</span>
+                  <div class="chips">
+                    <button class="chip" data-r-action="cam-sector" data-id="1">S1</button>
+                    <button class="chip" data-r-action="cam-sector" data-id="2">S2</button>
+                    <button class="chip" data-r-action="cam-sector" data-id="3">S3</button>
+                  </div>
+                </div>
+              </div>
+              <div class="cam-row"><span>Zoom</span>
+                <button class="btn ghost small" data-r-action="zoom" data-id="out" aria-label="Zoom out">−</button>
+                <input type="range" data-cam="zoom" min="${CAMERA_ZOOM_MIN}" max="${CAMERA_ZOOM_MAX}" step="0.1" aria-label="Zoom">
+                <button class="btn ghost small" data-r-action="zoom" data-id="in" aria-label="Zoom in">+</button>
+              </div>
+              <div class="cam-row"><span>Follow distance</span>
+                <input type="range" data-cam="followDistance" min="${CAMERA_DISTANCE_MIN}" max="${CAMERA_DISTANCE_MAX}" step="0.05" aria-label="Follow distance">
+                <em data-val="followDistance"></em>
+              </div>
+              <div class="cam-row"><span>Smoothing</span>
+                <input type="range" data-cam="smoothing" min="${CAMERA_SMOOTH_MIN}" max="${CAMERA_SMOOTH_MAX}" step="0.02" aria-label="Camera smoothing">
+                <em data-val="smoothing"></em>
+              </div>
+              <div class="cam-row"><span>Camera speed</span>
+                <input type="range" data-cam="moveSpeed" min="${CAMERA_SPEED_MIN}" max="${CAMERA_SPEED_MAX}" step="0.1" aria-label="Camera movement speed">
+                <em data-val="moveSpeed"></em>
+              </div>
+              <div class="chips mt-8">
+                <button class="chip" data-r-action="cam-flag" data-id="autoSwitch">Auto switch</button>
+                <button class="chip" data-r-action="cam-flag" data-id="showLabels">Driver labels</button>
+                <button class="chip" data-r-action="cam-flag" data-id="showInfo">Race info</button>
+                <button class="chip" data-r-action="cam-flag" data-id="paused">Pause camera</button>
+                <button class="chip" data-r-action="cam-reset">Reset camera</button>
+              </div>
+              <div class="tiny dim mt-8">In Manual mode, drag the map with one finger and pinch with two. Arrow keys also move the camera on desktop. Settings are saved with the game.</div>
+            </div>
+
             <div class="track-bottom">
               <div class="weather-box" id="weather-box"></div>
-              <div class="weather-box" id="timing-note">Live timing · sector data</div>
+              <div class="weather-box" id="timing-note">Positions and gaps from the live simulation</div>
             </div>
+
+            <div class="replay-bar" id="replay-bar" hidden>
+              <div class="row between wrap" style="gap:6px">
+                <div class="row" style="gap:4px">
+                  <button class="btn ghost small" data-r-action="rep-start" title="Jump to the start of the recording">⏮</button>
+                  <button class="btn ghost small" data-r-action="rep-back" title="Back 5 seconds">−5s</button>
+                  <button class="btn primary small" data-r-action="rep-play" id="rep-play">PAUSE</button>
+                  <button class="btn ghost small" data-r-action="rep-fwd" title="Forward 5 seconds">+5s</button>
+                  <button class="btn ghost small" data-r-action="rep-speed" id="rep-speed" title="Replay speed">1×</button>
+                </div>
+                <div class="row" style="gap:4px">
+                  <button class="btn ghost small" data-r-action="rep-inc" data-id="prev" title="Jump to the previous incident">◀ Inc</button>
+                  <button class="btn ghost small" data-r-action="rep-inc" data-id="next" title="Jump to the next incident">Inc ▶</button>
+                </div>
+              </div>
+              <input type="range" id="rep-slider" min="0" max="1" step="0.1" aria-label="Replay timeline">
+              <div class="row between wrap tiny"><span id="rep-time" class="mono">0:00 / 0:00</span><span id="rep-note" class="dim">Recorded race replay</span></div>
+            </div>
+
             <div class="finish-banner" id="finish-banner" hidden>
               <div>
                 <div class="tiny" style="letter-spacing:2px;color:var(--muted)">SESSION COMPLETE</div>
@@ -175,7 +336,7 @@ export class RaceView {
               <div class="sector-strip" id="sector-strip"></div>
               <div class="timing-scroll">
                 <table class="timing-table">
-                  <thead><tr><th>P</th><th>Driver</th><th>Gap</th><th>T</th><th>Stop</th><th>Last</th></tr></thead>
+                  <thead><tr><th>P</th><th>Driver</th><th>Gap</th><th>Int</th><th>Tyre</th><th>Stop</th><th>Last</th><th>Best</th></tr></thead>
                   <tbody id="timing-body"></tbody>
                 </table>
               </div>
@@ -264,7 +425,13 @@ export class RaceView {
             <h2 id="steward-title">Incident</h2>
             <div class="sm-replay-wrap">
               <canvas id="steward-replay" aria-label="Replay of the incident"></canvas>
-              <span class="sm-replay-tag">REPLAY</span>
+              <span class="sm-replay-tag" id="steward-replay-tag">REPLAY</span>
+            </div>
+            <div class="row wrap sm-replay-ctl" id="steward-replay-ctl">
+              <button class="btn ghost small" data-r-action="s-rew">Before</button>
+              <button class="btn ghost small" data-r-action="s-contact">Contact</button>
+              <button class="btn ghost small" data-r-action="s-fwd">After</button>
+              <button class="btn ghost small" data-r-action="s-play" id="s-play">PAUSE</button>
             </div>
             <div class="sm-what" id="steward-what"></div>
             <div class="sm-rule" id="steward-rule"></div>
@@ -281,7 +448,7 @@ export class RaceView {
               <button class="btn ghost small mt-8" data-r-action="s-pen-back">Back</button>
             </div>
             <div class="sm-result" id="steward-result" hidden></div>
-            <div class="tiny dim sm-foot">The race is paused while you decide. Your call counts for the season log.</div>
+            <div class="tiny dim sm-foot">The race is paused while you decide. The replay uses the recorded race positions. Your call counts for the season log.</div>
           </div>
         </div>
       </div>
@@ -305,9 +472,15 @@ export class RaceView {
   private attachEvents(): void {
     this.root.addEventListener('click', this.onClick);
     this.root.addEventListener('change', this.onChange);
+    this.root.addEventListener('input', this.onInput);
     this.root.addEventListener('toggle', this.onToggle, true);
     window.addEventListener('keydown', this.onKey);
     window.addEventListener('resize', this.resizeCanvas);
+    this.canvas.addEventListener('pointerdown', this.onPointerDown);
+    this.canvas.addEventListener('pointermove', this.onPointerMove);
+    this.canvas.addEventListener('pointerup', this.onPointerUp);
+    this.canvas.addEventListener('pointercancel', this.onPointerUp);
+    this.canvas.addEventListener('wheel', this.onWheel, { passive: false });
   }
 
   private onToggle = (e: Event): void => {
@@ -320,11 +493,100 @@ export class RaceView {
   };
 
   private onChange = (e: Event): void => {
-    const el = e.target as HTMLSelectElement;
-    if (el?.id !== 'intel-driver') return;
-    this.intelDriver = el.value;
-    this.intelTab = 'car';
-    this.updateIntel(true);
+    const el = e.target as HTMLSelectElement | HTMLInputElement;
+    if (!el) return;
+    if (el.id === 'intel-driver') {
+      this.intelDriver = el.value;
+      this.intelTab = 'car';
+      this.updateIntel(true);
+      return;
+    }
+    if (el.id === 'cam-target') {
+      this.cam.targetId = el.value || null;
+      if (this.cam.targetId) this.setCameraMode('follow');
+      else this.saveCam();
+      this.syncCamUi();
+      return;
+    }
+    if (el.dataset?.cam) this.saveCam();
+  };
+
+  private onInput = (e: Event): void => {
+    const el = e.target as HTMLInputElement;
+    if (!el) return;
+    if (el.id === 'rep-slider') {
+      this.replayT = Number(el.value);
+      this.replayPlaying = false;
+      this.updateReplayBar();
+      return;
+    }
+    const key = el.dataset?.cam as keyof CameraPrefs | undefined;
+    if (key === 'zoom' || key === 'followDistance' || key === 'smoothing' || key === 'moveSpeed') {
+      (this.cam[key] as number) = Number(el.value);
+      this.cam = normaliseCamera(this.cam);
+      this.syncCamUi();
+    }
+  };
+
+  /* ---------------------------------------------------------------- */
+  /* Pointer control of the map                                       */
+  /* ---------------------------------------------------------------- */
+
+  private onPointerDown = (e: PointerEvent): void => {
+    this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (this.pointers.size === 1) this.dragging = true;
+    if (this.pointers.size === 2) {
+      const [a, b] = [...this.pointers.values()];
+      this.pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+    }
+    try {
+      (e.target as Element).setPointerCapture?.(e.pointerId);
+    } catch {
+      /* pointer capture is optional */
+    }
+  };
+
+  private onPointerMove = (e: PointerEvent): void => {
+    const prev = this.pointers.get(e.pointerId);
+    if (!prev) return;
+    const cur = { x: e.clientX, y: e.clientY };
+    this.pointers.set(e.pointerId, cur);
+    if (this.pointers.size === 2) {
+      const [a, b] = [...this.pointers.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (this.pinchDist > 0 && d > 0) {
+        this.cam.zoom = clamp(this.cam.zoom * (d / this.pinchDist), CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX);
+        this.syncCamUi();
+      }
+      this.pinchDist = d;
+      return;
+    }
+    if (!this.dragging || this.cam.mode !== 'manual') return;
+    const rect = this.canvas.getBoundingClientRect();
+    const z = Math.max(1, this.camZoomS);
+    const dx = cur.x - prev.x;
+    const dy = cur.y - prev.y;
+    if (Math.abs(dx) + Math.abs(dy) < 0.5) return;
+    this.panX = clamp(this.panX - dx / z, -rect.width / 2, rect.width / 2);
+    this.panY = clamp(this.panY - dy / z, -rect.height / 2, rect.height / 2);
+  };
+
+  private onPointerUp = (e: PointerEvent): void => {
+    this.pointers.delete(e.pointerId);
+    if (this.pointers.size < 2) this.pinchDist = 0;
+    if (this.pointers.size === 0) {
+      this.dragging = false;
+      this.saveCam();
+    }
+  };
+
+  private onWheel = (e: WheelEvent): void => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    this.cam.zoom = clamp(this.cam.zoom * factor, CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX);
+    this.syncCamUi();
+    if (this.wheelSaveTimer) window.clearTimeout(this.wheelSaveTimer);
+    this.wheelSaveTimer = window.setTimeout(() => this.saveCam(), 500);
   };
 
   private onClick = (e: MouseEvent): void => {
@@ -353,6 +615,23 @@ export class RaceView {
       this.callSteward('penalty', id as StewardPenalty);
       return;
     }
+    if (action === 's-rew' || action === 's-contact' || action === 's-fwd') {
+      const inc = this.stewardIncident;
+      if (inc) {
+        const range = replayRange(this.race);
+        const target = inc.t + (action === 's-rew' ? -2.5 : action === 's-fwd' ? 2.5 : 0);
+        this.stewardReplayT = clamp(target, range.from, range.to);
+        this.stewardPlaying = false;
+        this.updateStewardPlayBtn();
+      }
+      return;
+    }
+    if (action === 's-play') {
+      this.stewardPlaying = !this.stewardPlaying;
+      this.stewardLastT = performance.now();
+      this.updateStewardPlayBtn();
+      return;
+    }
     if (action === 'audio') {
       const on = audio.toggle();
       el.textContent = `SFX ${on ? 'ON' : 'OFF'}`;
@@ -368,8 +647,11 @@ export class RaceView {
     if (action === 'speed') {
       this.race.speed = Number(id);
       this.paused = false;
+      this.replayOn = false;
+      this.replayPlaying = false;
       this.cb.toast(`Simulation speed ${id === '3' ? '4' : id}×`);
       this.updateSpeedButtons();
+      this.updateReplayBar();
       return;
     }
     if (action === 'pause') {
@@ -431,17 +713,97 @@ export class RaceView {
       this.updateIntel(true);
       return;
     }
+    if (action === 'cam-panel') {
+      this.camPanelOpen = !this.camPanelOpen;
+      const panel = this.root.querySelector('#cam-panel') as HTMLElement | null;
+      if (panel) panel.hidden = !this.camPanelOpen;
+      if (this.camPanelOpen) this.syncCamUi();
+      return;
+    }
+    if (action === 'cam-mode') {
+      this.setCameraMode(id as CameraMode);
+      return;
+    }
+    if (action === 'cam-sector') {
+      this.cam.sector = id === '2' ? 2 : id === '3' ? 3 : 1;
+      this.saveCam();
+      this.syncCamUi();
+      return;
+    }
+    if (action === 'cam-flag') {
+      if (id === 'autoSwitch') this.cam.autoSwitch = !this.cam.autoSwitch;
+      else if (id === 'showLabels') this.cam.showLabels = !this.cam.showLabels;
+      else if (id === 'showInfo') this.cam.showInfo = !this.cam.showInfo;
+      else if (id === 'paused') {
+        this.cam.paused = !this.cam.paused;
+        this.cb.toast(this.cam.paused ? 'Camera movement paused.' : 'Camera movement on.');
+      }
+      this.saveCam();
+      this.syncCamUi();
+      return;
+    }
+    if (action === 'cam-reset') {
+      const keep = { showLabels: this.cam.showLabels, showInfo: this.cam.showInfo };
+      this.cam = { ...defaultCamera(), showLabels: keep.showLabels, showInfo: keep.showInfo };
+      this.panX = 0;
+      this.panY = 0;
+      this.camSnap = true;
+      this.saveCam();
+      this.syncCamUi();
+      this.cb.toast('Camera reset to the race overview.');
+      return;
+    }
     if (action === 'zoom') {
       if (id === 'follow') {
-        const target = this.followId ? null : this.intelDriver ?? this.race.cars.find((c) => c.position === 1)?.driverId ?? null;
-        this.followId = target;
-        if (target) this.intelDriver = target;
+        if (this.cam.mode === 'follow') {
+          this.setCameraMode('overview');
+        } else {
+          const target = this.intelDriver ?? this.race.cars.find((c) => c.position === 1)?.driverId ?? null;
+          if (target) this.cam.targetId = target;
+          this.setCameraMode('follow');
+        }
         const btn = this.root.querySelector('#follow-btn');
-        if (btn) btn.classList.toggle('primary', !!target);
-        this.cb.toast(target ? `Following ${getDriver(this.world, target).name}.` : 'Camera follows the whole circuit.');
+        if (btn) btn.classList.toggle('primary', this.cam.mode === 'follow');
       } else {
-        this.zoom = id === 'in' ? Math.min(2.4, this.zoom + 0.3) : Math.max(1, this.zoom - 0.3);
+        this.cam.zoom = clamp(this.cam.zoom + (id === 'in' ? 0.3 : -0.3), CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX);
+        this.saveCam();
+        this.syncCamUi();
       }
+      return;
+    }
+    if (action === 'replay-toggle') {
+      this.toggleReplay();
+      return;
+    }
+    if (action === 'rep-play') {
+      const range = replayRange(this.race);
+      if (this.replayT >= range.to - 0.05) this.replayT = range.from;
+      this.replayPlaying = !this.replayPlaying;
+      this.updateReplayBar();
+      return;
+    }
+    if (action === 'rep-start') {
+      const range = replayRange(this.race);
+      this.replayT = range.from;
+      this.replayPlaying = false;
+      this.updateReplayBar();
+      return;
+    }
+    if (action === 'rep-back' || action === 'rep-fwd') {
+      const range = replayRange(this.race);
+      this.replayT = clamp(this.replayT + (id === 'fwd' ? 5 : -5), range.from, range.to);
+      this.replayPlaying = false;
+      this.updateReplayBar();
+      return;
+    }
+    if (action === 'rep-speed') {
+      const i = REPLAY_SPEEDS.indexOf(this.replaySpeed);
+      this.replaySpeed = REPLAY_SPEEDS[(i + 1) % REPLAY_SPEEDS.length];
+      this.updateReplayBar();
+      return;
+    }
+    if (action === 'rep-inc') {
+      this.jumpReplayIncident(id === 'next' ? 1 : -1);
       return;
     }
     if (action === 'end') {
@@ -491,6 +853,245 @@ export class RaceView {
   };
 
   /* ---------------------------------------------------------------- */
+  /* Camera                                                           */
+  /* ---------------------------------------------------------------- */
+
+  private saveCam(): void {
+    this.world.camera = normaliseCamera(this.cam);
+    this.cam = this.world.camera;
+    this.cb.autosave();
+  }
+
+  private setCameraMode(mode: CameraMode): void {
+    const prev = this.cam.mode;
+    this.cam.mode = mode;
+    if (mode === 'overview') {
+      this.panX = 0;
+      this.panY = 0;
+    }
+    if (mode === 'manual' && prev !== 'manual' && this.screenTrack) {
+      // Start the manual view where the camera is now.
+      const rect = this.canvas.getBoundingClientRect();
+      const view = this.camView;
+      if (view.focusFrac != null && rect.width > 0) {
+        const f = screenPointAt(this.screenTrack, this.camFrac, this.camLat);
+        this.panX = clamp(f.x - rect.width / 2, -rect.width / 2, rect.width / 2);
+        this.panY = clamp(f.y - rect.height / 2, -rect.height / 2, rect.height / 2);
+      }
+    }
+    // Snap focus when entering from a mode that has no track focus, so the view does not sweep the whole lap.
+    if (mode === 'overview' || prev === 'overview' || prev === 'manual' || mode === 'manual') this.camSnap = true;
+    if (mode === 'follow') {
+      const running = this.race.cars.find((c) => c.status !== 'retired' && c.status !== 'dsq');
+      if (!this.cam.targetId && running) this.cam.targetId = running.driverId;
+    }
+    this.saveCam();
+    this.syncCamUi();
+    const btn = this.root.querySelector('#follow-btn');
+    if (btn) btn.classList.toggle('primary', mode === 'follow');
+  }
+
+  /** Cars for the camera view: live cars or the cars from the replay frame. */
+  private camCars(): CamCar[] {
+    const byId = new Map(this.race.cars.map((c) => [c.driverId, c]));
+    return this.carsForFrame().map((c) => {
+      const live = byId.get(c.id);
+      return { driverId: c.id, distance: c.distance, lat: c.lat, status: c.status, lapMs: live?.lapMs, position: live?.position };
+    });
+  }
+
+  private updateCamera(dtMs: number): void {
+    // Switch to the incident camera when a new incident happens during live racing.
+    const latestId = this.race.incidents[0]?.id ?? null;
+    if (latestId !== this.incidentSeen) {
+      this.incidentSeen = latestId;
+      if (!this.replayOn && shouldAutoSwitch(this.cam, this.race, null)) {
+        this.cam.mode = 'incident';
+        this.saveCam();
+        this.syncCamUi();
+      }
+    }
+    const view = resolveCamera(this.cam, this.race, this.camCars());
+    this.camView = view;
+    const snap = this.camSnap || !this.camInit;
+    if (snap) {
+      this.camSnap = false;
+      this.camInit = true;
+      if (view.focusFrac != null) {
+        this.camFrac = view.focusFrac;
+        this.camLat = view.focusLat;
+        this.camZoomS = view.zoom;
+      } else {
+        this.camZoomS = this.cam.mode === 'overview' ? 1 : view.zoom;
+      }
+      return;
+    }
+    if (this.cam.paused) return;
+    const s = this.cam.smoothing;
+    if (view.focusFrac != null) {
+      let d = (view.focusFrac - this.camFrac) % 1;
+      if (d > 0.5) d -= 1;
+      if (d < -0.5) d += 1;
+      // Smooth along the lap direction so the view never sweeps the long way round.
+      this.camFrac = ((smoothFocus(this.camFrac, this.camFrac + d, s, dtMs) % 1) + 1) % 1;
+      this.camLat = smoothFocus(this.camLat, view.focusLat, s, dtMs);
+      this.camZoomS = smoothFocus(this.camZoomS, view.zoom, s, dtMs);
+    } else {
+      this.camZoomS = this.cam.mode === 'overview' ? 1 : smoothFocus(this.camZoomS, view.zoom, s, dtMs);
+    }
+  }
+
+  private syncCamUi(): void {
+    const panel = this.root.querySelector('#cam-panel');
+    if (!panel) return;
+    panel.querySelectorAll<HTMLElement>('#cam-modes .chip').forEach((c) => c.classList.toggle('active', c.dataset.id === this.cam.mode));
+    panel.querySelectorAll<HTMLElement>('[data-r-action="cam-sector"]').forEach((c) => c.classList.toggle('active', Number(c.dataset.id) === this.cam.sector));
+    const flagBtn = (id: string, on: boolean) => {
+      const b = panel.querySelector<HTMLElement>(`[data-r-action="cam-flag"][data-id="${id}"]`);
+      if (b) {
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      }
+    };
+    flagBtn('autoSwitch', this.cam.autoSwitch);
+    flagBtn('showLabels', this.cam.showLabels);
+    flagBtn('showInfo', this.cam.showInfo);
+    flagBtn('paused', this.cam.paused);
+    const help = panel.querySelector('#cam-help');
+    if (help) help.textContent = modeInfo(this.cam.mode).help;
+    const sel = panel.querySelector<HTMLSelectElement>('#cam-target');
+    if (sel) sel.value = this.cam.mode === 'follow' ? this.cam.targetId ?? '' : '';
+    panel.querySelectorAll<HTMLInputElement>('input[data-cam]').forEach((inp) => {
+      const key = inp.dataset.cam as keyof CameraPrefs;
+      const val = this.cam[key];
+      if (typeof val === 'number' && document.activeElement !== inp) inp.value = String(val);
+      const em = panel.querySelector<HTMLElement>(`[data-val="${key}"]`);
+      if (em && typeof val === 'number') {
+        em.textContent = key === 'smoothing' ? val.toFixed(2) : key === 'followDistance' ? `${val.toFixed(2)}×` : key === 'zoom' ? `${val.toFixed(1)}×` : `${val.toFixed(1)}×`;
+      }
+    });
+    const followBtn = this.root.querySelector('#follow-btn');
+    if (followBtn) followBtn.classList.toggle('primary', this.cam.mode === 'follow');
+    const weatherBox = this.root.querySelector<HTMLElement>('#weather-box');
+    if (weatherBox) weatherBox.style.display = this.cam.showInfo ? '' : 'none';
+    const leaderBox = this.root.querySelector<HTMLElement>('#leader-box');
+    if (leaderBox) leaderBox.style.display = this.cam.showInfo ? '' : 'none';
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Replay                                                           */
+  /* ---------------------------------------------------------------- */
+
+  private toggleReplay(): void {
+    if (this.replayOn) {
+      this.replayOn = false;
+      this.replayPlaying = false;
+      this.panX = 0;
+      this.panY = 0;
+      this.cb.toast('Back to the live race.');
+      this.updateReplayBar();
+      this.updateDom(true);
+      return;
+    }
+    const range = replayRange(this.race);
+    if (this.race.replay.length < 2 || range.to <= range.from) {
+      this.cb.toast('The replay needs a few seconds of racing first.', 'bad');
+      return;
+    }
+    this.replayOn = true;
+    this.replayPlaying = true;
+    this.replaySpeed = 1;
+    this.replayT = range.from;
+    this.panX = 0;
+    this.panY = 0;
+    this.camSnap = true;
+    this.cb.toast('Replay started. The race is paused while you watch.');
+    this.updateReplayBar();
+    this.updateDom(true);
+  }
+
+  private jumpReplayIncident(dir: 1 | -1): void {
+    const markers = replayMarkers(this.race);
+    if (!markers.length) {
+      this.cb.toast('No incident has been recorded yet.', 'bad');
+      return;
+    }
+    const range = replayRange(this.race);
+    let idx = -1;
+    if (dir > 0) idx = markers.findIndex((m) => m.t > this.replayT + 0.05);
+    else {
+      for (let i = markers.length - 1; i >= 0; i--) {
+        if (markers[i].t < this.replayT - 0.05) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    if (idx < 0) idx = dir > 0 ? 0 : markers.length - 1;
+    const marker = markers[idx];
+    this.replayOn = true;
+    this.replayT = clamp(marker.t - 1.5, range.from, range.to);
+    this.replayPlaying = true;
+    this.replaySpeed = 1;
+    if (this.cam.mode !== 'manual') {
+      this.cam.mode = 'incident';
+      this.camSnap = true;
+      this.saveCam();
+      this.syncCamUi();
+    }
+    this.cb.toast(`Replay: ${marker.label}.`);
+    this.updateReplayBar();
+    this.updateDom(true);
+  }
+
+  private updateReplayBar(): void {
+    const bar = this.root.querySelector<HTMLElement>('#replay-bar');
+    const note = this.root.querySelector<HTMLElement>('#timing-note');
+    if (bar) bar.hidden = !this.replayOn;
+    const btn = this.root.querySelector<HTMLElement>('#replay-btn');
+    if (btn) {
+      btn.textContent = this.replayOn ? 'LIVE' : 'REPLAY';
+      btn.classList.toggle('primary', this.replayOn);
+    }
+    const live = this.root.querySelector<HTMLElement>('#race-live');
+    if (live) live.textContent = this.replayOn ? 'REPLAY' : 'LIVE';
+    if (note) note.textContent = this.replayOn ? 'Replay · recorded positions' : 'Positions and gaps from the live simulation';
+    const bottom = this.root.querySelector<HTMLElement>('.track-bottom');
+    if (bottom) bottom.style.display = this.replayOn ? 'none' : '';
+    if (!this.replayOn) return;
+    const range = replayRange(this.race);
+    const slider = this.root.querySelector<HTMLInputElement>('#rep-slider');
+    if (slider) {
+      slider.min = String(range.from);
+      slider.max = String(Math.max(range.to, range.from + 0.1));
+      slider.step = '0.1';
+      if (document.activeElement !== slider) slider.value = String(this.replayT);
+    }
+    const t = this.root.querySelector<HTMLElement>('#rep-time');
+    if (t) t.textContent = `${formatReplayClock(this.replayT)} / ${formatReplayClock(range.to)}`;
+    const play = this.root.querySelector<HTMLElement>('#rep-play');
+    if (play) play.textContent = this.replayPlaying ? 'PAUSE' : 'PLAY';
+    const speed = this.root.querySelector<HTMLElement>('#rep-speed');
+    if (speed) speed.textContent = `${this.replaySpeed}×`;
+  }
+
+  private carsForFrame(): FrameCar[] {
+    if (this.replayOn) {
+      const states = replayStatesAt(this.race, this.replayT) ?? [];
+      return states.map((s) => ({ id: s.driverId, distance: s.distance, lat: s.lat, yaw: s.yaw, status: s.status, frac: s.frac, replay: true }));
+    }
+    return this.race.cars.map((c) => ({
+      id: c.driverId,
+      distance: c.distance,
+      lat: c.lat ?? 0,
+      yaw: c.yaw ?? 0,
+      status: c.status,
+      frac: c.status === 'finished' ? 0.999 : lapFractionOf(c.distance),
+      replay: false,
+    }));
+  }
+
+  /* ---------------------------------------------------------------- */
   /* Stewards panel                                                   */
   /* ---------------------------------------------------------------- */
 
@@ -501,14 +1102,22 @@ export class RaceView {
     if (calls) calls.hidden = show;
   }
 
+  private updateStewardPlayBtn(): void {
+    const btn = this.root.querySelector<HTMLElement>('#s-play');
+    if (btn) btn.textContent = this.stewardPlaying ? 'PAUSE' : 'PLAY';
+  }
+
   private openSteward(): void {
     const inc = this.world.steward?.pending;
     if (!inc) return;
     const modal = this.root.querySelector('#steward-modal') as HTMLElement | null;
     if (!modal) return;
     this.stewardIncident = inc;
-    this.stewardOpenedAt = performance.now();
-    this.stewardGeo = null;
+    const range = replayRange(this.race);
+    this.stewardReplayT = clamp(inc.t - 3, range.from, range.to);
+    this.stewardPlaying = true;
+    this.stewardLastT = performance.now();
+    this.updateStewardPlayBtn();
     const rule = ruleFor(inc.offence);
     const culprit = getDriver(this.world, inc.culpritId);
     const culpritTeam = getTeam(this.world, culprit.teamId);
@@ -521,11 +1130,13 @@ export class RaceView {
     if (off) off.textContent = rule.name.toUpperCase();
     const title = this.root.querySelector('#steward-title');
     if (title) title.textContent = rule.name;
+    const tag = this.root.querySelector('#steward-replay-tag');
+    if (tag) tag.textContent = this.race.replay.length >= 2 ? 'RECORDED REPLAY' : 'REPLAY';
     const what = this.root.querySelector('#steward-what');
     if (what) {
       what.innerHTML = `
-        <div class="sm-driver"><span class="team-dot" style="background:${culpritTeam.color}"></span><b>${esc(culprit.name)}</b> <span class="dim">${esc(culpritTeam.name)} · P${this.carPosition(inc.culpritId)}</span></div>
-        ${other && otherTeam ? `<div class="sm-driver"><span class="team-dot" style="background:${otherTeam.color}"></span><b>${esc(other.name)}</b> <span class="dim">${esc(otherTeam.name)} · P${this.carPosition(inc.otherId ?? '')}</span></div>` : ''}
+        <div class="sm-driver"><span class="team-dot" style="background:${culpritTeam.color}"></span><b>${esc(culprit.name)}</b> <span class="dim">#${culprit.number} · ${esc(culpritTeam.name)} · P${this.carPosition(inc.culpritId)}</span></div>
+        ${other && otherTeam ? `<div class="sm-driver"><span class="team-dot" style="background:${otherTeam.color}"></span><b>${esc(other.name)}</b> <span class="dim">#${other.number} · ${esc(otherTeam.name)} · P${this.carPosition(inc.otherId ?? '')}</span></div>` : ''}
         <div class="sm-desc">${esc(inc.description)}</div>`;
     }
     const ruleEl = this.root.querySelector('#steward-rule');
@@ -599,6 +1210,10 @@ export class RaceView {
     else if (!inc && !this.stewardTimer && this.stewardIncident) this.closeSteward();
   }
 
+  /**
+   * Incident replay from the recorded race frames. It draws the real cars at
+   * the recorded moment, with the same car renderer as the live race.
+   */
   private drawStewardReplay(now: number): void {
     const canvas = this.root.querySelector('#steward-replay') as HTMLCanvasElement | null;
     const inc = this.stewardIncident;
@@ -611,7 +1226,6 @@ export class RaceView {
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
-      this.stewardGeo = null;
     }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
@@ -620,108 +1234,90 @@ export class RaceView {
     ctx.fillStyle = '#070b12';
     ctx.fillRect(0, 0, w, h);
 
-    if (!this.stewardGeo) {
-      const layout = this.race.circuit.layout;
-      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-      for (const [x, y] of layout) {
-        minX = Math.min(minX, x); maxX = Math.max(maxX, x);
-        minY = Math.min(minY, y); maxY = Math.max(maxY, y);
-      }
-      const pad = 16;
-      const scale = Math.min((w - pad * 2) / (maxX - minX || 1), (h - pad * 2) / (maxY - minY || 1));
-      const ox = (w - (maxX - minX) * scale) / 2 - minX * scale;
-      const oy = (h - (maxY - minY) * scale) / 2 - minY * scale;
-      const pts = layout.map(([x, y]) => [x * scale + ox, y * scale + oy] as [number, number]);
-      pts.push(pts[0]);
-      const cum = [0];
-      let total = 0;
-      for (let i = 1; i < pts.length; i++) {
-        total += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
-        cum.push(total);
-      }
-      this.stewardGeo = { pts, cum, total };
+    const key = `${w}x${h}`;
+    if (!this.stewardScreen || this.stewardScreenKey !== key) {
+      this.stewardScreen = buildScreenTrack(this.trackGeo, w, h);
+      this.stewardScreenKey = key;
     }
-    const g = this.stewardGeo;
-    const at = (frac: number): { x: number; y: number } => {
-      let f = frac % 1;
-      if (f < 0) f += 1;
-      const target = f * g.total;
-      let lo = 0, hi = g.cum.length - 1;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (g.cum[mid] < target) lo = mid + 1;
-        else hi = mid;
-      }
-      const i = Math.max(1, lo);
-      const segLen = g.cum[i] - g.cum[i - 1] || 1;
-      const t = (target - g.cum[i - 1]) / segLen;
-      const a = g.pts[i - 1];
-      const b = g.pts[i];
-      return { x: a[0] + (b[0] - a[0]) * t, y: a[1] + (b[1] - a[1]) * t };
-    };
+    const st = this.stewardScreen;
+    const win = replayWindow(this.race, inc.t, 4, 4);
+    const states = this.race.replay.length >= 2 && win.to > win.from ? replayStatesAt(this.race, clamp(this.stewardReplayT, win.from, win.to)) : null;
 
-    const path = new Path2D();
-    g.pts.forEach((p, i) => (i === 0 ? path.moveTo(p[0], p[1]) : path.lineTo(p[0], p[1])));
-    path.closePath();
-    ctx.lineJoin = 'round';
-    ctx.strokeStyle = '#0e1522';
-    ctx.lineWidth = 13;
-    ctx.stroke(path);
-    ctx.strokeStyle = '#3a4a63';
-    ctx.lineWidth = 8;
-    ctx.stroke(path);
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.font = '700 9px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    if (!states) {
+      ctx.fillText('NO RECORDED REPLAY YET', 8, 15);
+      ctx.fillStyle = 'rgba(255,255,255,0.55)';
+      ctx.font = '600 8px system-ui, sans-serif';
+      ctx.fillText('The replay starts after the first seconds of racing.', 8, 27);
+      return;
+    }
+    if (this.stewardPlaying) {
+      const dt = Math.min(60, Math.max(0, now - this.stewardLastT));
+      this.stewardLastT = now;
+      this.stewardReplayT += (dt / 1000) * 6;
+      if (this.stewardReplayT > win.to) this.stewardReplayT = win.from;
+    } else {
+      this.stewardLastT = now;
+    }
+    const t = clamp(this.stewardReplayT, win.from, win.to);
+    const frame = replayStatesAt(this.race, t) ?? [];
+    const focus = screenPointAt(st, clamp(inc.frac, 0, 0.999), inc.lat ?? 0);
+    const z = 2.1;
     ctx.save();
-    ctx.setLineDash([3, 10]);
-    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
-    ctx.lineWidth = 1;
-    ctx.stroke(path);
+    ctx.beginPath();
+    ctx.rect(0, 0, w, h);
+    ctx.clip();
+    ctx.translate(w / 2, h / 2);
+    ctx.scale(z, z);
+    ctx.translate(-focus.x, -focus.y);
+    drawTrack(ctx, st, { showInfo: false, dim: true });
+    // Incident location ring.
+    ctx.strokeStyle = 'rgba(255,212,0,0.9)';
+    ctx.lineWidth = 2 / z;
+    ctx.beginPath();
+    ctx.arc(focus.x, focus.y, 13, 0, Math.PI * 2);
+    ctx.stroke();
+    const size = clamp(st.roadPx * 0.85, 15, 34);
+    for (const s of frame) {
+      if (s.status === 'retired' || s.status === 'dsq') continue;
+      const driver = getDriver(this.world, s.driverId);
+      const team = getTeam(this.world, driver.teamId);
+      const p = screenPointAt(st, s.frac, s.lat);
+      const off = trackLimitState(this.trackGeo, s.frac, s.lat).offTrack;
+      drawF1Car(ctx, p.x, p.y, p.angle, {
+        size,
+        color: team.color,
+        accent: teamAccent(team.color),
+        number: driver.number,
+        label: driver.code,
+        showLabel: true,
+        showNumber: true,
+        labelColor: teamAccent(team.color),
+        yaw: s.yaw,
+        highlight: s.driverId === inc.culpritId || s.driverId === inc.otherId,
+        offTrack: off,
+      });
+    }
     ctx.restore();
 
-    const phase = ((now - this.stewardOpenedAt) % 3200) / 3200;
-    const move = Math.min(1, phase / 0.45);
-    const back = (1 - move) * 0.055;
-    const point = at(inc.frac);
-
-    // Turn marker.
-    ctx.strokeStyle = 'rgba(255,212,0,0.85)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(point.x, point.y, 11, 0, Math.PI * 2);
-    ctx.stroke();
-
-    const culprit = this.race.cars.find((c) => c.driverId === inc.culpritId);
-    const other = inc.otherId ? this.race.cars.find((c) => c.driverId === inc.otherId) : null;
-    const dot = (frac: number, color: string, code: string): void => {
-      const p = at(frac);
-      ctx.fillStyle = color;
-      ctx.strokeStyle = 'rgba(0,0,0,0.65)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, 7.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#fff';
-      ctx.font = '700 8px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(code, p.x, p.y - 9);
-      ctx.textAlign = 'left';
-    };
-    if (other) dot(inc.frac + 0.016 - back * 0.85, getTeam(this.world, other.teamId).color, getDriver(this.world, other.driverId).code);
-    if (culprit) dot(inc.frac - back, getTeam(this.world, culprit.teamId).color, getDriver(this.world, culprit.driverId).code);
-
-    // Contact flash on the still picture.
-    if (phase > 0.45 && phase < 0.8) {
-      const pulse = (phase - 0.45) / 0.35;
-      ctx.strokeStyle = `rgba(225,6,0,${0.85 * (1 - pulse)})`;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(point.x, point.y, 12 + pulse * 22, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-
+    const rel = t - inc.t;
+    ctx.fillStyle = 'rgba(255,255,255,0.78)';
+    ctx.font = '700 9px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(`${rel < -0.15 ? 'BEFORE CONTACT' : rel > 0.15 ? 'AFTER CONTACT' : 'AT CONTACT'} · ${rel >= 0 ? '+' : ''}${rel.toFixed(1)} s · LAP ${Math.min(inc.lap, this.race.totalLaps)}`, 8, 14);
     ctx.fillStyle = 'rgba(255,255,255,0.55)';
-    ctx.font = '700 8px sans-serif';
-    ctx.fillText(inc.turn ? `TURN ${inc.turn} · LAP ${inc.lap}` : `PIT LANE · LAP ${inc.lap}`, 8, 13);
+    ctx.font = '600 8px system-ui, sans-serif';
+    const c = getDriver(this.world, inc.culpritId).code;
+    const o = inc.otherId ? getDriver(this.world, inc.otherId).code : '';
+    ctx.fillText(o ? `#${getDriver(this.world, inc.culpritId).number} ${c} vs #${getDriver(this.world, inc.otherId!).number} ${o}` : `#${getDriver(this.world, inc.culpritId).number} ${c}`, 8, 26);
+    // Progress bar.
+    const prog = (t - win.from) / Math.max(0.001, win.to - win.from);
+    ctx.fillStyle = 'rgba(255,255,255,0.15)';
+    ctx.fillRect(8, h - 8, w - 16, 3);
+    ctx.fillStyle = '#ffd400';
+    ctx.fillRect(8, h - 8, (w - 16) * prog, 3);
   }
 
   private handleKey(e: KeyboardEvent): void {
@@ -730,9 +1326,13 @@ export class RaceView {
     const k = e.key.toLowerCase();
     if (k === ' ') {
       e.preventDefault();
-      this.paused = !this.paused;
-      const b = this.root.querySelector('#pause-btn') as HTMLElement;
-      if (b) b.textContent = this.paused ? 'RESUME' : 'PAUSE';
+      if (this.replayOn) {
+        this.clickAction('rep-play', '');
+      } else {
+        this.paused = !this.paused;
+        const b = this.root.querySelector('#pause-btn') as HTMLElement;
+        if (b) b.textContent = this.paused ? 'RESUME' : 'PAUSE';
+      }
     } else if (k === 'g') this.clickAction('flag', 'green');
     else if (k === 'y') this.clickAction('flag', 'yellow');
     else if (k === 'u') this.clickAction('flag', 'double-yellow');
@@ -740,6 +1340,21 @@ export class RaceView {
     else if (k === 's') this.clickAction('flag', 'sc');
     else if (k === 'r') this.clickAction('flag', 'red');
     else if (k === 'e') this.clickAction('end', '');
+    else if (k === 'c') {
+      const order: CameraMode[] = ['overview', 'follow', 'battle', 'leader', 'incident', 'sector', 'manual'];
+      const idx = order.indexOf(this.cam.mode);
+      this.clickAction('cam-mode', order[(idx + 1) % order.length]);
+    } else if (k === 'l') this.clickAction('replay-toggle', '');
+    else if (k.startsWith('arrow')) {
+      if (this.cam.mode === 'manual') {
+        const step = 24 * this.cam.moveSpeed;
+        const rect = this.canvas.getBoundingClientRect();
+        if (k === 'arrowleft') this.panX = clamp(this.panX + step, -rect.width / 2, rect.width / 2);
+        if (k === 'arrowright') this.panX = clamp(this.panX - step, -rect.width / 2, rect.width / 2);
+        if (k === 'arrowup') this.panY = clamp(this.panY + step, -rect.height / 2, rect.height / 2);
+        if (k === 'arrowdown') this.panY = clamp(this.panY - step, -rect.height / 2, rect.height / 2);
+      }
+    }
   }
 
   private clickAction(action: string, id: string): void {
@@ -760,16 +1375,27 @@ export class RaceView {
     const dt = now - this.lastFrame;
     this.lastFrame = now;
 
-    if (!this.paused && !this.race.finalized && (this.race.status === 'running' || this.race.status === 'suspended')) {
+    if (!this.paused && !this.replayOn && !this.race.finalized && (this.race.status === 'running' || this.race.status === 'suspended')) {
       if (this.race.status === 'running') stepRace(this.world, dt);
+    }
+    if (this.replayOn && this.replayPlaying) {
+      const range = replayRange(this.race);
+      this.replayT += (dt / 1000) * 30 * this.replaySpeed;
+      if (this.replayT >= range.to) {
+        this.replayT = range.to;
+        this.replayPlaying = false;
+        this.updateReplayBar();
+      }
     }
 
     this.pollGamepad(now);
+    this.updateCamera(dt);
 
     if (now - this.lastDom > 140) {
       this.updateDom(false);
       this.lastDom = now;
     }
+    if (this.replayOn) this.updateReplayBar();
     if (this.race.status === 'finished' && !this.race.finalized) this.updateFinish();
     this.draw();
     if (this.stewardIncident) this.drawStewardReplay(now);
@@ -828,7 +1454,7 @@ export class RaceView {
   /** Update the live feed in place. Each note keeps its own DOM node and open state. */
   private updateFeed(body: Element): void {
     const notes = buildIntelFeed(this.world, this.race);
-    let list = body.querySelector<HTMLElement>('.intel-feed');
+    const list = body.querySelector<HTMLElement>('.intel-feed');
     if (!list) {
       body.innerHTML = this.feedHtml(notes);
       return;
@@ -890,7 +1516,6 @@ export class RaceView {
   private intelHtml(): string {
     const race = this.race;
     const world = this.world;
-    const money = (n: number) => `${n.toFixed(1)}`;
     if (this.intelTab === 'feed') {
       return this.feedHtml(buildIntelFeed(world, race));
     }
@@ -898,6 +1523,7 @@ export class RaceView {
     if (this.intelTab === 'track') {
       const info = trackInfo(race.circuit);
       const corner = cornerInfo(race.circuit, this.intelCorner);
+      const geo = this.trackGeo;
       return `
         <div class="row between wrap"><span class="badge">${esc(info.name)}</span><span class="badge">EST. ${info.lengthKm} km</span><span class="badge">${info.corners} CORNERS</span><span class="badge">${info.drsZones} DRS</span><span class="badge">EST. ${info.elevationM} m ELEV</span></div>
         <div class="tiny mt-8"><b>Generic guide:</b> ${esc(info.guide)}</div>
@@ -909,6 +1535,8 @@ export class RaceView {
           <div><div class="tiny dim">PIT ENTRY · GENERIC GUIDE</div><div class="tiny">${esc(info.pitEntry)}</div></div>
           <div><div class="tiny dim">PIT EXIT · GENERIC GUIDE</div><div class="tiny">${esc(info.pitExit)}</div></div>
         </div>
+        <div class="tiny dim mt-8">TRACK MODEL ON THE MAP</div>
+        <div class="tiny">Racing surface 12 m wide (model). Kerbs 1 m. Run-off 10 m. Gravel 8 m. Barrier 25 m from the centre line. White lines mark the track limit. Kerbs are drawn at ${geo.corners.length} detected corners. DRS zone positions are a model estimate.</div>
         <div class="tiny dim mt-8">SECTORS · GENERIC GUIDE</div>
         ${info.sectors.map((s) => `<div class="tiny"><b>S${s.id}</b> ${esc(s.share)} · ${esc(s.note)}</div>`).join('')}
         <div class="tiny dim mt-8">SELECT A CORNER</div>
@@ -932,7 +1560,7 @@ export class RaceView {
         .sort((a, b) => a.position - b.position)
         .map((c) => {
           const d = getDriver(world, c.driverId);
-          return `<option value="${c.driverId}" ${c.driverId === car.driverId ? 'selected' : ''}>${esc(d.code)} · ${esc(d.name)}${c.status === 'retired' ? ' (DNF)' : ''}</option>`;
+          return `<option value="${c.driverId}" ${c.driverId === car.driverId ? 'selected' : ''}>#${d.number} ${esc(d.code)} · ${esc(d.name)}${c.status === 'retired' ? ' (DNF)' : ''}</option>`;
         })
         .join('');
       return `<select id="intel-driver" aria-label="Select a car">${options}</select><div id="intel-car-body">${this.carBodyHtml(car)}</div>`;
@@ -978,12 +1606,12 @@ export class RaceView {
         ${recent.length ? recent.map((s) => {
           const d = getDriver(world, s.driverId);
           return `<div class="intel-row">
-            <div class="row between wrap"><b class="small">${esc(d.name)} · lap ${s.lap}</b><span class="badge">${(s.stationaryMs / 1000).toFixed(1)}s stop</span></div>
+            <div class="row between wrap"><b class="small">${esc(d.name)} · lap ${Math.min(s.lap, race.totalLaps)}</b><span class="badge">${(s.stationaryMs / 1000).toFixed(1)}s stop</span></div>
             <div class="tiny dim">${esc(TYRE_LABELS[s.tyreFrom])} → ${esc(TYRE_LABELS[s.tyreTo])} · pit lane ${(s.totalMs / 1000).toFixed(1)}s · ${s.planned ? 'planned' : 'unplanned'}</div>
             <div class="tiny dim">${esc(s.reason)}</div>
           </div>`;
         }).join('') : '<div class="empty">No stop yet.</div>'}
-        <div class="tiny dim mt-8">Pit-lane time includes the speed limit and the stop. Stationary time is the crew work on the car.</div>`;
+        <div class="tiny dim mt-8">Pit-lane time includes the speed limit and the stop. Stationary time is the crew work on the car. A car in the pit lane is drawn on the pit lane beside the start and finish line.</div>`;
     }
 
     if (this.intelTab === 'control') {
@@ -1012,7 +1640,7 @@ export class RaceView {
       <div class="tiny mt-8"><b>Grip:</b> ${esc(w.grip)}</div>
       <div class="tiny mt-8"><b>Wet sections:</b> ${esc(w.wetSections)}</div>
       <div class="tiny dim mt-8">${esc(w.effect)}</div>
-      <div class="tiny dim mt-8">Forecast: ${esc(race.weather.forecast)}. Track temperature and tyre temperature come from the race model.</div>`;
+      <div class="tiny dim mt-8">Forecast: ${esc(race.weather.forecast)}. Air and track temperature, humidity, wind and wetness are race model values.</div>`;
   }
 
   /** Car tab content below the select. Rebuilt alone so the select stays in place. */
@@ -1027,24 +1655,43 @@ export class RaceView {
     const info = explain('car', car.driverId, world, race);
     const badge = car.status === 'running' ? `P${car.position}` : car.status === 'retired' ? 'DNF' : car.status.toUpperCase();
     const open = this.intelOpen.has('car-advanced') ? ' open' : '';
+    const frac = lapFractionOf(car.distance);
+    const limits = car.pitTimer > 0 ? null : trackLimitState(this.trackGeo, frac, car.lat ?? 0);
+    const limitText = !limits
+      ? 'In the pit lane.'
+      : limits.offTrack
+        ? `OFF TRACK: ${wheelNames(limits)} beyond the white line, ${limits.zone === 'runoff' ? 'in the run-off' : limits.zone === 'gravel' ? 'in the gravel' : 'at the barrier'}. ${car.trackLimitStrikes} time(s) this race.`
+        : limits.wheelsOutside > 0
+          ? `${limits.wheelsOutside} wheel(s) beyond the white line (${wheelNames(limits)}), ${limits.zone === 'runoff' ? 'in the run-off' : 'on the line'}. Not off track.`
+          : limits.onKerb
+            ? 'On the white line or kerb. Legal.'
+            : 'All four wheels inside the white line.';
+    const recent = race.incidents.filter((i) => i.cars.includes(car.driverId)).slice(0, 3);
+    const penaltyText = car.penaltyNotes?.length ? car.penaltyNotes.join(' ') : car.penaltySeconds > 0 ? `+${car.penaltySeconds}s` : 'none';
     return `
-      <div class="row between wrap mt-8"><b class="small">${esc(driver.name)} · ${esc(team.name)}</b><span class="badge" style="color:${team.color}">${esc(badge)}</span></div>
+      <div class="row between wrap mt-8"><b class="small">#${driver.number} ${esc(driver.name)} · ${esc(team.name)}</b><span class="badge ${car.offTrack ? 'red' : ''}" style="color:${team.color}">${esc(badge)}${car.offTrack ? ' · OFF TRACK' : ''}</span></div>
       <div class="tiny dim">Car ${driver.code} · ${esc(driver.country)} · ${driver.age} years · ${tyre.label} tyre</div>
       <div class="intel-grid mt-8">
         <div><div class="tiny dim">SPEED</div><b class="mono">${tel.speedKph} km/h</b></div>
-        <div><div class="tiny dim">GEAR</div><b class="mono">${tel.gear}</b></div>
+        <div><div class="tiny dim">GEAR (MODEL)</div><b class="mono">${tel.gear}</b></div>
         <div><div class="tiny dim">RPM (MODEL)</div><b class="mono">${tel.rpm}</b></div>
-        <div><div class="tiny dim">DRS</div><b class="mono">${tel.drs}</b></div>
+        <div><div class="tiny dim">DRS (MODEL)</div><b class="mono">${tel.drs}</b></div>
         <div><div class="tiny dim">GAP AHEAD</div><b class="mono">${this.gapAhead(car) === 999 ? '—' : `${this.gapAhead(car).toFixed(1)} s`}</b></div>
+        <div><div class="tiny dim">LAP</div><b class="mono">${Math.min(car.lap, race.totalLaps)}/${race.totalLaps}</b></div>
         <div><div class="tiny dim">LAST LAP</div><b class="mono">${car.lastLapMs ? formatLapTime(car.lastLapMs) : '—'}</b></div>
         <div><div class="tiny dim">BEST LAP</div><b class="mono">${car.bestLapMs ? formatLapTime(car.bestLapMs) : '—'}</b></div>
         <div><div class="tiny dim">STOPS</div><b class="mono">${car.stops}</b></div>
+        <div><div class="tiny dim">DAMAGE (MODEL)</div><b class="mono">${Math.round(car.damage)}%</b></div>
+        <div><div class="tiny dim">PENALTIES</div><b class="mono">${esc(penaltyText)}</b></div>
+        <div><div class="tiny dim">SIDE</div><b class="mono">${(car.lat ?? 0) >= 0 ? 'R' : 'L'} ${Math.abs(car.lat ?? 0).toFixed(1)} m</b></div>
       </div>
       <div class="tel-bars mt-8">
-        <div class="tel-bar"><span>THROTTLE ${tel.throttle}%</span><i style="width:${tel.throttle}%"></i></div>
-        <div class="tel-bar brake"><span>BRAKE ${tel.brake}%</span><i style="width:${tel.brake}%"></i></div>
+        <div class="tel-bar"><span>THROTTLE ${tel.throttle}% (MODEL)</span><i style="width:${tel.throttle}%"></i></div>
+        <div class="tel-bar brake"><span>BRAKE ${tel.brake}% (MODEL)</span><i style="width:${tel.brake}%"></i></div>
       </div>
       <div class="tiny dim mt-8">SECTORS ${car.sectors ? car.sectors.map((s, i) => `S${i + 1} ${(s / 1000).toFixed(3)}`).join(' · ') : 'pending'}</div>
+      <div class="tiny dim mt-8">TRACK LIMITS (SIMULATED POSITION)</div>
+      <div class="tiny ${limits?.offTrack ? 'off-text' : ''}">${esc(limitText)}</div>
       <div class="tiny dim mt-8">${esc(info.simple)}</div>
       <details class="mt-8" data-keep="car-advanced"${open}><summary class="tiny dim">Advanced car report</summary><div class="tiny dim" style="margin-top:4px">${esc(info.advanced)}</div></details>
       <div class="row wrap mt-8" style="gap:6px">
@@ -1052,7 +1699,9 @@ export class RaceView {
         <button class="btn small ghost" data-r-action="intel-tab" data-id="pit">Pit strategy</button>
         <button class="btn small ghost" data-r-action="zoom" data-id="follow">Follow on map</button>
       </div>
-      <div class="tiny dim mt-8">Telemetry: speed is real (from lap time and track length). Gear, RPM, throttle and brake are model estimates. Fuel is not simulated.</div>`;
+      <div class="tiny dim mt-8">RECENT INCIDENTS</div>
+      ${recent.length ? recent.map((i) => `<div class="tiny dim">Lap ${Math.min(i.lap, race.totalLaps)} · ${esc(i.type.replace('-', ' '))} · ${esc(i.description)}</div>`).join('') : '<div class="tiny dim">None in this session.</div>'}
+      <div class="tiny dim mt-8">Telemetry: speed is real (from lap time and track length). Gear, RPM, throttle, brake and damage are model estimates. Fuel is not simulated. The side and track-limit line come from the simulated car position on the track model.</div>`;
   }
 
   private updateDom(force: boolean): void {
@@ -1092,15 +1741,18 @@ export class RaceView {
       (scState as HTMLElement).style.color = race.status === 'suspended' ? 'var(--red)' : race.flag === 'green' ? 'var(--green)' : 'var(--yellow)';
     }
 
+    // Real weather values from the race model.
     const weatherBox = this.root.querySelector('#weather-box');
     if (weatherBox) {
-      weatherBox.innerHTML = `<b>${esc(race.weather.condition)}</b> · Track ${Math.round(48 + race.weather.wetness * 6)}°C · ${Math.max(0, Math.min(100, Math.round(race.weather.wetness * 100)))}% wet<br><span class="dim">Forecast: ${esc(race.weather.forecast)}</span>`;
+      const w = race.weather;
+      const wetPct = Math.max(0, Math.min(100, Math.round(w.wetness * 100)));
+      weatherBox.innerHTML = `<b>${esc(w.condition)}</b> · Air ${Math.round(w.airTemp)}°C · Track ${Math.round(w.trackTemp)}°C · ${wetPct}% wet<br><span class="dim">Humidity ${Math.max(0, Math.min(100, Math.round(w.humidity)))}% · Wind ${Math.round(w.windKph)} km/h ${esc(w.windDir)} · Forecast: ${esc(w.forecast)}</span>`;
     }
 
     const rows = timingTower(this.world);
     const leader = rows[0];
     const leaderBox = this.root.querySelector('#leader-box');
-    if (leaderBox) leaderBox.innerHTML = leader ? `P1 · <b style="color:${leader.color}">${esc(leader.code)}</b> ${esc(leader.name)}` : '—';
+    if (leaderBox) leaderBox.innerHTML = leader ? `P1 · <b style="color:${leader.color}">#${leader.number} ${esc(leader.code)}</b> ${esc(leader.name)}` : '—';
 
     const sectorEl = this.root.querySelector('#sector-strip');
     if (sectorEl) {
@@ -1119,13 +1771,16 @@ export class RaceView {
           const cls = r.status === 'retired' ? 'retired' : r.status === 'dsq' ? 'dsq' : r.position === 1 ? 'leader' : r.pitting ? 'pitting' : '';
           const tyreColor = TYRE_COLORS[r.tyre as Tyre] ?? '#ccc';
           const wearTone = r.wear > 75 ? 'color:#ff7b76' : r.wear > 45 ? 'color:#ffd400' : 'color:#8a99b3';
+          const gapCell = r.status === 'retired' ? '<span style="color:#ff7b76">DNF</span>' : r.status === 'dsq' ? 'DSQ' : r.pitting ? 'PIT' : esc(r.gap);
           return `<tr class="${cls}" data-r-action="intel-car" data-id="${r.driverId}" title="Open the car page">
             <td class="tpos">${r.status === 'retired' ? '—' : r.status === 'dsq' ? 'DSQ' : r.position}</td>
-            <td><span class="team-bar" style="background:${r.color}"></span><span class="tname">${esc(r.name)}</span><span class="tcode">${esc(r.code)} · ${esc(r.teamName)}${r.notes.length ? ` · ${esc(r.notes.join(' '))}` : r.penalty ? ` · +${r.penalty}s` : ''}</span></td>
-            <td>${r.status === 'retired' ? '<span style="color:#ff7b76">DNF</span>' : r.status === 'dsq' ? 'DSQ' : r.pitting ? 'PIT' : esc(r.gap)}</td>
+            <td><span class="team-bar" style="background:${r.color}"></span><span class="tname">${esc(r.name)}</span><span class="tcode">#${r.number} · ${esc(r.code)} · ${esc(r.teamName)}${r.notes.length ? ` · ${esc(r.notes.join(' '))}` : r.penalty ? ` · +${r.penalty}s` : ''}</span></td>
+            <td>${gapCell}</td>
+            <td>${r.status === 'retired' || r.status === 'dsq' ? '—' : esc(r.interval)}</td>
             <td title="Wear ${r.wear}%"><span class="tyre-chip" style="background:${tyreColor}">${TYRE_LABELS[r.tyre as Tyre]}</span> <span style="${wearTone}">${r.wear}%</span></td>
             <td>${r.stops}</td>
             <td>${esc(r.lastLap)}</td>
+            <td>${esc(r.bestLap)}</td>
           </tr>`;
         })
         .join('');
@@ -1143,14 +1798,15 @@ export class RaceView {
               .slice(0, 12)
               .map((inc) => {
                 const sev = inc.severity === 'high' ? 'red' : inc.severity === 'medium' ? 'yellow' : 'blue';
+                const turnTxt = inc.frac != null ? ` · ${(inc.frac * 100).toFixed(0)}% of lap` : '';
                 return `<div class="incident-card">
-                  <div class="ih"><div><span class="badge ${sev}">${inc.severity}</span> <b class="small">Lap ${inc.lap} · ${inc.type.replace('-', ' ')}</b></div>
+                  <div class="ih"><div><span class="badge ${sev}">${inc.severity}</span> <b class="small">Lap ${Math.min(inc.lap, race.totalLaps)} · ${inc.type.replace('-', ' ')}</b></div>
                   <span class="tiny dim">${inc.handled ? 'HANDLED' : 'OPEN'}</span></div>
                   <div class="idesc">${esc(inc.description)}</div>
+                  <div class="tiny dim">${formatClock(inc.t)}${turnTxt} · recorded position on the map</div>
                   <div class="irec">${esc(inc.recommended)}</div>
                   <div class="iact">
                     ${inc.caseId ? `<span class="badge teal">Investigation opened</span>` : `<button class="btn small" data-r-action="investigate" data-id="${inc.id}">Open investigation</button>`}
-                    <button class="btn small ghost" data-r-action="end" style="display:none"></button>
                   </div>
                 </div>`;
               })
@@ -1184,53 +1840,17 @@ export class RaceView {
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     this.canvas.width = Math.round(rect.width * dpr);
     this.canvas.height = Math.round(rect.height * dpr);
-    this.geometry = null;
+    this.screenTrack = null;
+    this.screenKey = '';
   };
 
-  private buildGeometry(w: number, h: number): { pts: [number, number][]; cum: number[]; total: number; width: number; height: number } {
-    const layout = this.race.circuit.layout;
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    for (const [x, y] of layout) {
-      minX = Math.min(minX, x); maxX = Math.max(maxX, x);
-      minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+  private ensureScreenTrack(w: number, h: number): ScreenTrack {
+    const key = `${Math.round(w)}x${Math.round(h)}`;
+    if (!this.screenTrack || this.screenKey !== key) {
+      this.screenTrack = buildScreenTrack(this.trackGeo, w, h);
+      this.screenKey = key;
     }
-    const pad = Math.min(w, h) * 0.09 + 10;
-    const scale = Math.min((w - pad * 2) / (maxX - minX), (h - pad * 2) / (maxY - minY));
-    const ox = (w - (maxX - minX) * scale) / 2 - minX * scale;
-    const oy = (h - (maxY - minY) * scale) / 2 - minY * scale;
-    const pts = layout.map(([x, y]) => [x * scale + ox, y * scale + oy] as [number, number]);
-    pts.push(pts[0]);
-    const cum = [0];
-    let total = 0;
-    for (let i = 1; i < pts.length; i++) {
-      total += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
-      cum.push(total);
-    }
-    return { pts, cum, total, width: w, height: h };
-  }
-
-  private pointAt(frac: number): { x: number; y: number; angle: number } {
-    const g = this.geometry;
-    if (!g) return { x: 0, y: 0, angle: 0 };
-    let f = frac % 1;
-    if (f < 0) f += 1;
-    const target = f * g.total;
-    let lo = 0, hi = g.cum.length - 1;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (g.cum[mid] < target) lo = mid + 1;
-      else hi = mid;
-    }
-    const i = Math.max(1, lo);
-    const segLen = g.cum[i] - g.cum[i - 1] || 1;
-    const t = (target - g.cum[i - 1]) / segLen;
-    const a = g.pts[i - 1];
-    const b = g.pts[i];
-    return {
-      x: a[0] + (b[0] - a[0]) * t,
-      y: a[1] + (b[1] - a[1]) * t,
-      angle: Math.atan2(b[1] - a[1], b[0] - a[0]),
-    };
+    return this.screenTrack;
   }
 
   private draw(): void {
@@ -1243,181 +1863,111 @@ export class RaceView {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    // Backdrop.
-    const bg = ctx.createRadialGradient(w / 2, h / 2, 20, w / 2, h / 2, Math.max(w, h) * 0.7);
-    bg.addColorStop(0, '#0d141f');
-    bg.addColorStop(1, '#060910');
-    ctx.fillStyle = bg;
+    ctx.fillStyle = '#070b11';
     ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = 'rgba(255,255,255,0.028)';
-    ctx.lineWidth = 1;
-    for (let x = 0; x < w; x += 40) {
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
-    }
-    for (let y = 0; y < h; y += 40) {
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
-    }
+    const st = this.ensureScreenTrack(w, h);
+    const view = this.camView;
+    const manual = this.cam.mode === 'manual';
 
-    const key = `${Math.round(w)}x${Math.round(h)}`;
-    if (!this.geometry || this.geometryKey !== key) {
-      this.geometry = this.buildGeometry(w, h);
-      this.geometryKey = key;
+    // Camera focus: track fraction in a car mode, or the centre plus pan.
+    let focus: { x: number; y: number };
+    if (view.focusFrac == null) {
+      focus = {
+        x: clamp(w / 2 + (manual ? this.panX : 0), w * 0.12, w * 0.88),
+        y: clamp(h / 2 + (manual ? this.panY : 0), h * 0.12, h * 0.88),
+      };
+    } else {
+      focus = screenPointAt(st, this.camFrac, this.camLat);
     }
-    const g = this.geometry;
-    const roadW = Math.max(12, Math.min(34, Math.min(w, h) * 0.05));
+    const z = this.cam.mode === 'overview' ? 1 : clamp(this.camZoomS, 1, CAMERA_ZOOM_MAX);
 
-    // Camera: zoom and follow. All track and car drawing sits inside this frame.
     ctx.save();
-    if (this.zoom !== 1 || this.followId) {
-      const followCar = this.followId ? this.race.cars.find((c) => c.driverId === this.followId) : null;
-      const focus = followCar ? this.pointAt(followCar.status === 'finished' ? 0.999 : followCar.distance) : { x: w / 2, y: h / 2 };
-      ctx.translate(w / 2, h / 2);
-      ctx.scale(this.zoom, this.zoom);
-      ctx.translate(-focus.x, -focus.y);
-    }
+    ctx.translate(w / 2, h / 2);
+    ctx.scale(z, z);
+    ctx.translate(-focus.x, -focus.y);
 
-    const path = new Path2D();
-    g.pts.forEach((p, i) => (i === 0 ? path.moveTo(p[0], p[1]) : path.lineTo(p[0], p[1])));
-    path.closePath();
+    drawTrack(ctx, st, { showInfo: this.cam.showInfo && z < 2.8, dim: this.replayOn });
 
-    // Outer glow / verge.
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
-    ctx.strokeStyle = '#0a0f18';
-    ctx.lineWidth = roadW + 12;
-    ctx.stroke(path);
-    // Kerbs (alternating red/white).
-    ctx.save();
-    ctx.setLineDash([9, 9]);
-    ctx.strokeStyle = '#e9edf5';
-    ctx.lineWidth = roadW + 4;
-    ctx.stroke(path);
-    ctx.lineDashOffset = 9;
-    ctx.strokeStyle = '#c81020';
-    ctx.stroke(path);
-    ctx.restore();
-    // Asphalt.
-    ctx.strokeStyle = '#242d3d';
-    ctx.lineWidth = roadW;
-    ctx.stroke(path);
-    ctx.strokeStyle = 'rgba(255,255,255,0.05)';
-    ctx.lineWidth = roadW * 0.62;
-    ctx.stroke(path);
-    // Centre line.
-    ctx.save();
-    ctx.setLineDash([3, 12]);
-    ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-    ctx.lineWidth = 1;
-    ctx.stroke(path);
-    ctx.restore();
-
-    // Sector markers.
-    for (const frac of [1 / 3, 2 / 3]) {
-      const p = this.pointAt(frac);
-      ctx.save();
-      ctx.translate(p.x, p.y);
-      ctx.rotate(p.angle);
-      ctx.fillStyle = 'rgba(255,212,0,0.7)';
-      ctx.fillRect(-1, -roadW / 2, 2, roadW);
-      ctx.restore();
-    }
-
-    // Start / finish line.
-    const start = this.pointAt(0);
-    ctx.save();
-    ctx.translate(start.x, start.y);
-    ctx.rotate(start.angle);
-    const cells = 7;
-    const cw = roadW / cells;
-    for (let i = 0; i < cells; i++) {
-      ctx.fillStyle = i % 2 === 0 ? '#f2f4f8' : '#11151c';
-      ctx.fillRect(-2, -roadW / 2 + i * cw, 4, cw);
-    }
-    ctx.fillStyle = '#f2f4f8';
-    ctx.fillRect(-2, -roadW / 2, 4, 2);
-    ctx.restore();
-
-    // Pit lane label near start.
-    ctx.save();
-    ctx.translate(start.x, start.y);
-    ctx.rotate(start.angle);
-    ctx.fillStyle = 'rgba(255,255,255,0.35)';
-    ctx.font = `700 ${Math.max(7, Math.min(11, w * 0.011))}px ${getComputedStyle(document.body).fontFamily}`;
-    ctx.fillText('PIT LANE', -6, roadW / 2 + 16);
-    ctx.restore();
-
-    // Cars.
-    const ordered = [...this.race.cars].sort((a, b) => b.position - a.position);
-    for (const car of ordered) {
-      if (car.status === 'retired') continue;
-      const frac = car.status === 'finished' ? 0.999 : car.distance;
-      const pos = this.pointAt(frac);
-      const team = getTeam(this.world, car.teamId);
-      const driver = getDriver(this.world, car.driverId);
-      const size = Math.max(7, Math.min(15, Math.min(w, h) * 0.019));
-      ctx.save();
-      ctx.translate(pos.x, pos.y);
-      ctx.rotate(pos.angle);
-      if (car.status === 'dsq') ctx.globalAlpha = 0.35;
-      // shadow
-      ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    // Incident markers at their recorded positions.
+    const now = performance.now();
+    const pulse = 0.55 + 0.45 * Math.sin(now / 260);
+    const replayCut = this.replayOn ? this.replayT + 0.05 : Infinity;
+    const marks = this.race.incidents.filter((i) => i.t <= replayCut).slice(0, 6);
+    for (const inc of marks) {
+      const p = screenPointAt(st, clamp(inc.frac ?? 0, 0, 0.999), inc.lat ?? 0);
+      const colour = inc.type === 'collision' || inc.type === 'barrier' ? '#ff5a52' : inc.type === 'mechanical' || inc.type === 'weather' ? '#ffb020' : '#ffd400';
+      ctx.strokeStyle = colour;
+      ctx.globalAlpha = inc.severity === 'high' ? pulse : 0.8;
+      ctx.lineWidth = 1.6 / z;
       ctx.beginPath();
-      roundRect(ctx, -size * 0.62 + 1, -size * 0.32 + 1.5, size * 1.24, size * 0.64, 2.5);
-      ctx.fill();
-      // body
-      ctx.fillStyle = team.color;
-      ctx.strokeStyle = car.position === 1 ? '#ffffff' : 'rgba(0,0,0,0.55)';
-      ctx.lineWidth = car.position === 1 ? 1.4 : 1;
-      ctx.beginPath();
-      roundRect(ctx, -size * 0.62, -size * 0.32, size * 1.24, size * 0.64, 2.5);
-      ctx.fill();
+      ctx.arc(p.x, p.y, 7, 0, Math.PI * 2);
       ctx.stroke();
-      // cockpit + front wing
-      ctx.fillStyle = 'rgba(0,0,0,0.55)';
-      ctx.fillRect(-size * 0.1, -size * 0.16, size * 0.34, size * 0.32);
-      ctx.fillStyle = 'rgba(255,255,255,0.75)';
-      ctx.fillRect(size * 0.34, -size * 0.42, size * 0.16, size * 0.84);
-      if (car.pitTimer > 0) {
-        ctx.fillStyle = '#ffd400';
-        ctx.fillRect(-size * 0.5, -size * 0.5, size, size * 0.14);
-      }
-      ctx.restore();
-
-      // Driver code label for the top half of the field.
-      if (car.position <= 10) {
-        const fs = Math.max(6.5, Math.min(9, size * 0.72));
-        ctx.font = `800 ${fs}px ${getComputedStyle(document.body).fontFamily}`;
-        const label = driver.code;
-        const tw = ctx.measureText(label).width;
-        const lx = pos.x + Math.cos(pos.angle + Math.PI / 2) * (size + 5) - tw / 2;
-        const ly = pos.y + Math.sin(pos.angle + Math.PI / 2) * (size + 5) + fs * 0.35;
-        ctx.fillStyle = 'rgba(5,8,13,0.75)';
-        ctx.beginPath();
-        roundRect(ctx, lx - 2.5, ly - fs, tw + 5, fs + 3, 2);
-        ctx.fill();
-        ctx.fillStyle = team.color === '#ffffff' || team.color === '#e8e8e8' ? '#d8dde8' : team.color;
-        ctx.fillText(label, lx, ly);
-      }
+      ctx.beginPath();
+      ctx.moveTo(p.x - 3, p.y);
+      ctx.lineTo(p.x + 3, p.y);
+      ctx.moveTo(p.x, p.y - 3);
+      ctx.lineTo(p.x, p.y + 3);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
     }
 
-    // Safety car marker on the pit exit.
-    if (this.race.flag === 'sc') {
-      const p = this.pointAt(0.003);
-      ctx.save();
-      ctx.translate(p.x, p.y);
-      ctx.fillStyle = '#ff8000';
-      ctx.beginPath();
-      roundRect(ctx, -5, -4, 10, 8, 2);
-      ctx.fill();
-      ctx.fillStyle = '#000';
-      ctx.font = '700 6px sans-serif';
-      ctx.fillText('SC', -4, 2.5);
-      ctx.restore();
+    const cars = this.carsForFrame();
+    const liveById = new Map(this.race.cars.map((c) => [c.driverId, c]));
+    // Draw the back of the field first so the leaders stay on top.
+    const drawOrder = [...cars].sort((a, b) => rankOf(a.status) - rankOf(b.status));
+    const visibleCount = drawOrder.filter((c) => c.status !== 'retired' && c.status !== 'dsq').length;
+    const baseCar = clamp(st.roadPx * 0.74 * Math.pow(z, 0.42), 9, 30);
+    const leaderId = cars.find((c) => c.status === 'running' || c.status === 'finished')?.id ?? null;
+    for (const c of drawOrder) {
+      if (c.status === 'retired') continue;
+      const driver = getDriver(this.world, c.id);
+      const team = getTeam(this.world, driver.teamId);
+      const live = liveById.get(c.id);
+      const pos = screenPointAt(st, c.frac, c.lat);
+      const limits = trackLimitState(this.trackGeo, c.frac, c.lat);
+      drawF1Car(ctx, pos.x, pos.y, pos.angle, {
+        size: baseCar,
+        color: team.color,
+        accent: teamAccent(team.color),
+        number: driver.number,
+        label: driver.code,
+        showLabel: this.cam.showLabels,
+        showNumber: true,
+        labelColor: teamAccent(team.color),
+        yaw: c.yaw,
+        alpha: c.status === 'dsq' ? 0.3 : 1,
+        highlight: c.id === leaderId && c.status !== 'dsq',
+        pitting: !c.replay && !!live && live.pitTimer > 0,
+        offTrack: limits.offTrack,
+        tyreColor: c.replay ? undefined : live ? TYRE_COLORS[live.tyre] : undefined,
+        simple: baseCar < 12 || visibleCount > 16,
+      });
+    }
+
+    // Safety car marker at the front of the field.
+    if (!this.replayOn && this.race.flag === 'sc' && leaderId) {
+      const lc = cars.find((c) => c.id === leaderId);
+      if (lc) {
+        const p = screenPointAt(st, (lc.frac + 0.004) % 1, 0);
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.angle);
+        ctx.fillStyle = '#ff8000';
+        ctx.beginPath();
+        ctx.rect(-3, -2.5, 7, 5);
+        ctx.fill();
+        ctx.fillStyle = '#1a0d00';
+        ctx.font = '800 4.5px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('SC', 0.5, 0.3);
+        ctx.restore();
+      }
     }
 
     ctx.restore();
 
-    // Weather overlay.
+    // Weather overlay (screen space).
     if (this.race.weather.wetness > 0.18) {
       const t = performance.now() / 1000;
       ctx.strokeStyle = `rgba(150,190,255,${0.10 + this.race.weather.wetness * 0.16})`;
@@ -1440,6 +1990,11 @@ export class RaceView {
       ctx.fillStyle = 'rgba(255,212,0,0.035)';
       ctx.fillRect(0, 0, w, h);
     }
+    if (this.replayOn) {
+      ctx.fillStyle = 'rgba(0, 210, 190, 0.035)';
+      ctx.fillRect(0, 0, w, h);
+    }
+    void inkOn;
   }
 
   /* ---------------------------------------------------------------- */
@@ -1468,12 +2023,20 @@ export class RaceView {
   destroy(): void {
     this.destroyed = true;
     if (this.stewardTimer) window.clearTimeout(this.stewardTimer);
+    if (this.wheelSaveTimer) window.clearTimeout(this.wheelSaveTimer);
     audio.stopEngine();
     cancelAnimationFrame(this.raf);
     this.root.removeEventListener('click', this.onClick);
+    this.root.removeEventListener('change', this.onChange);
+    this.root.removeEventListener('input', this.onInput);
     this.root.removeEventListener('toggle', this.onToggle, true);
     window.removeEventListener('keydown', this.onKey);
     window.removeEventListener('resize', this.resizeCanvas);
+    this.canvas.removeEventListener('pointerdown', this.onPointerDown);
+    this.canvas.removeEventListener('pointermove', this.onPointerMove);
+    this.canvas.removeEventListener('pointerup', this.onPointerUp);
+    this.canvas.removeEventListener('pointercancel', this.onPointerUp);
+    this.canvas.removeEventListener('wheel', this.onWheel);
     this.root.innerHTML = '';
   }
 }
@@ -1482,14 +2045,16 @@ export class RaceView {
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
 
-function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
-  const radius = Math.min(r, w / 2, h / 2);
-  ctx.moveTo(x + radius, y);
-  ctx.arcTo(x + w, y, x + w, y + h, radius);
-  ctx.arcTo(x + w, y + h, x, y + h, radius);
-  ctx.arcTo(x, y + h, x, y, radius);
-  ctx.arcTo(x, y, x + w, y, radius);
-  ctx.closePath();
+/** Draw order: later entries are drawn on top. */
+function rankOf(status: string): number {
+  return status === 'finished' ? 2 : status === 'running' ? 1 : 0;
+}
+
+function formatReplayClock(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
 }
 
 function formatClock(seconds: number): string {

@@ -24,6 +24,8 @@ function injectIncident(world: World, overrides: Partial<RaceIncident> = {}): vo
     lap: 12,
     type: 'collision',
     cars: [driver.id],
+    frac: 0.4,
+    lat: 0,
     description: `Test contact involving ${driver.name}.`,
     severity: 'medium',
     recommended: '5s',

@@ -8,6 +8,36 @@ export type Flag = 'green' | 'yellow' | 'double-yellow' | 'vsc' | 'sc' | 'red';
 export type Tyre = 'soft' | 'medium' | 'hard' | 'inter' | 'wet';
 export type RaceStatus = 'running' | 'suspended' | 'finished';
 
+export type CameraMode = 'overview' | 'follow' | 'battle' | 'leader' | 'incident' | 'sector' | 'manual';
+
+/** Camera behaviour the player sets. Saved with the world. */
+export interface CameraPrefs {
+  mode: CameraMode;
+  /** User zoom multiplier on top of the mode zoom. */
+  zoom: number;
+  /** Focus smoothing per frame at 60 fps, 0.02-0.6. Higher is faster. */
+  smoothing: number;
+  /** Camera movement speed for manual pan, 0.2-2. */
+  moveSpeed: number;
+  /** Follow distance: 0.5 is close, 2 is wide. */
+  followDistance: number;
+  /** Switch to the incident camera when a new incident happens. */
+  autoSwitch: boolean;
+  showLabels: boolean;
+  showInfo: boolean;
+  /** Pause camera movement, not the race. */
+  paused: boolean;
+  /** Follow target for the follow camera. */
+  targetId: string | null;
+  sector: 1 | 2 | 3;
+}
+
+/** One recorded replay sample. `c` is a flat list: [distance, lat, yaw, status] per car. */
+export interface ReplayFrame {
+  t: number;
+  c: number[];
+}
+
 export type DeptId =
   | 'presidency'
   | 'sporting'
@@ -47,6 +77,8 @@ export interface Driver {
   id: string;
   name: string;
   code: string;
+  /** Race number shown on the car. */
+  number: number;
   teamId: string;
   age: number;
   country: string;
@@ -239,6 +271,24 @@ export interface RaceCar {
   noise: number;
   lapStart: number;
   position: number;
+  /** Lateral offset from the track centre line in metres. Positive = right. */
+  lat: number;
+  /** Extra rotation from a spin, radians. Decays to zero. */
+  yaw: number;
+  /** All four wheels are completely outside the white line. */
+  offTrack: boolean;
+  /** 0-4 wheels completely outside the white line. */
+  wheelsOutside: number;
+  /** Completed four-wheel-off episodes in this race. */
+  trackLimitStrikes: number;
+  /** Sim time when the current four-wheel-off episode started, else null. */
+  offSinceT: number | null;
+  /** Driver directly ahead when the episode started, for the advantage check. */
+  offAheadId: string | null;
+  /** Lateral offset at the deepest point of the current off-track episode, metres. */
+  offLat: number;
+  /** Sim seconds until this car can take part in a new contact. */
+  contactCooldown: number;
 }
 
 export type IncidentType =
@@ -246,7 +296,8 @@ export type IncidentType =
   | 'collision'
   | 'off-track'
   | 'track-limits'
-  | 'weather';
+  | 'weather'
+  | 'barrier';
 
 export interface RaceIncident {
   id: string;
@@ -254,6 +305,10 @@ export interface RaceIncident {
   lap: number;
   type: IncidentType;
   cars: string[];
+  /** Where on the lap the incident happened (0-1). */
+  frac: number;
+  /** Lateral offset from the track centre line in metres. */
+  lat: number;
   description: string;
   severity: 'low' | 'medium' | 'high';
   recommended: string;
@@ -297,6 +352,8 @@ export interface RaceState {
   finalized: boolean;
   redFlagCause: string | null;
   penaltiesIssued: string[];
+  /** Recorded race samples for the replay and the incident replay. */
+  replay: ReplayFrame[];
 }
 
 export interface QualiCar {
@@ -369,6 +426,8 @@ export interface StewardIncident {
   otherId: string | null;
   turn: number | null;
   frac: number;
+  /** Lateral offset of the car from the track centre line, metres. */
+  lat?: number;
   description: string;
   severity: 'low' | 'medium' | 'high';
 }
@@ -752,6 +811,8 @@ export interface World {
   steward: StewardState;
   /** The AI stewarding department: agents, investigations, documents. */
   stewardDept: StewardDeptState;
+  /** Saved camera preferences. */
+  camera: CameraPrefs;
 }
 
 

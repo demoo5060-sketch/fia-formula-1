@@ -3,6 +3,7 @@ import { WORLD_VERSION, reorderClassification } from './world';
 import { emptyStewardState } from './stewards';
 import { createFinanceState } from './finance';
 import { createStewardDept } from './steward-dept';
+import { normaliseCamera } from './camera';
 
 export interface SaveMeta {
   slot: number;
@@ -148,6 +149,7 @@ export function migrateWorld(world: World): World {
   // Released and expired contracts do not stay in the save.
   world.finance.contracts = world.finance.contracts.filter((c) => c.status === 'active');
   world.pendingDsq = world.pendingDsq ?? [];
+  world.camera = normaliseCamera(world.camera);
   if (!world.stewardDept || !Array.isArray(world.stewardDept.agents) || !world.stewardDept.agents.length) {
     world.stewardDept = createStewardDept();
   } else {
@@ -194,6 +196,12 @@ export function migrateWorld(world: World): World {
       car.penaltyNotes = car.penaltyNotes ?? [];
       car.tyreAge = car.tyreAge ?? 0;
       car.lastPitLap = car.lastPitLap ?? null;
+      Object.assign(car, { lat: 0, yaw: 0, offTrack: false, wheelsOutside: 0, trackLimitStrikes: 0, offSinceT: null, offAheadId: null, offLat: 0, contactCooldown: 0, ...pickTrackFields(car as unknown as { [key: string]: unknown }) });
+    }
+    world.lastRace.replay = Array.isArray(world.lastRace.replay) ? world.lastRace.replay.filter((f) => f && typeof f.t === 'number' && Array.isArray(f.c)) : [];
+    for (const inc of world.lastRace.incidents ?? []) {
+      inc.frac = typeof inc.frac === 'number' ? inc.frac : 0;
+      inc.lat = typeof inc.lat === 'number' ? inc.lat : 0;
     }
   }
   // Older saves kept DSQ cars in their finishing slot. Move them to the bottom
@@ -220,6 +228,32 @@ export function migrateWorld(world: World): World {
     d.penaltyPoints = d.penaltyPoints ?? 0;
     d.rivalId = d.rivalId ?? null;
     d.retired = d.retired ?? false;
+    if (typeof d.number !== 'number' || !Number.isFinite(d.number)) d.number = fallbackNumber(world, d.id);
   }
   return world;
+}
+
+/** Keep only the new track fields that exist, so older cars get safe defaults. */
+function pickTrackFields(car: { [key: string]: unknown }): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of ['lat', 'yaw', 'offTrack', 'wheelsOutside', 'trackLimitStrikes', 'offSinceT', 'offAheadId', 'offLat', 'contactCooldown']) {
+    if (k in car && car[k] !== undefined) out[k] = car[k];
+  }
+  return out;
+}
+
+/** A stable race number for an old save that has none. */
+function fallbackNumber(world: World, driverId: string): number {
+  const used = new Set(world.drivers.filter((d) => typeof d.number === 'number' && d.number !== 0).map((d) => d.number));
+  const fromId = Number(driverId.replace(/[^0-9]/g, '')) || 0;
+  let n = fromId >= 2 && fromId <= 99 && !used.has(fromId) ? fromId : 0;
+  if (!n) {
+    for (let i = 2; i <= 99; i++) {
+      if (!used.has(i)) {
+        n = i;
+        break;
+      }
+    }
+  }
+  return n || 99;
 }

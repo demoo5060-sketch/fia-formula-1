@@ -32,6 +32,7 @@ import {
 import { Rng, clamp, formatLapTime, round2, uid } from './rng';
 import { autoResolveSteward, queueRefereeReview } from './stewards';
 import { runStewardDepartment } from './stewarding';
+import { runRoleAgents } from './roles';
 import {
   BARRIER_M,
   CAR_LENGTH_M,
@@ -1522,6 +1523,8 @@ export function finalizeRace(world: World): RaceResult | null {
     addNews(world, `The ${world.year} season is complete`, 'The championship is decided. Review the season and move on to the next year in the FIA headquarters.', 'critical');
   }
 
+  // The role agents record their round work from the session data.
+  runRoleAgents(world);
   // AI teams react and might protest.
   aiPostRaceReview(world);
   world.updated = Date.now();

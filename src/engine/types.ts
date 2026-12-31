@@ -679,6 +679,8 @@ export interface DeptIncident {
   teamId: string;
   description: string;
   detectedBy: string;
+  /** The real race incident behind this case, when there is one. */
+  raceIncidentId?: string | null;
   reportedToRaceControl: boolean;
   assignedTo: string;
   evidence: EvidenceItem[];
@@ -745,6 +747,148 @@ export interface StewardDeptState {
   documents: DecisionDocument[];
   stats: StewardStats;
   career: StewardCareer;
+}
+
+/* ------------------------------------------------------------------ */
+/* FIA roles and departments (Part 23)                                 */
+/* ------------------------------------------------------------------ */
+
+/** The 15 FIA roles. Each role has its own duties, dashboard and permissions. */
+export type FiaRoleId =
+  | 'president'
+  | 'race-director'
+  | 'chief-steward'
+  | 'steward'
+  | 'technical-delegate'
+  | 'sporting-delegate'
+  | 'safety-delegate'
+  | 'medical-delegate'
+  | 'clerk'
+  | 'marshal'
+  | 'scrutineer'
+  | 'pit-official'
+  | 'timing-official'
+  | 'championship-admin'
+  | 'comms-officer';
+
+/** Individual Role Mode: the player works in the selected role. FIA Management Mode: the player supervises every department and may switch into any role to act. */
+export type RoleMode = 'individual' | 'management';
+
+/** Actions a role may perform. A role without the permission is refused and the refusal is logged. */
+export type RolePermission =
+  | 'president.oversee'
+  | 'president.approve'
+  | 'president.reject'
+  | 'race.flag'
+  | 'race.pit-lane'
+  | 'race.penalty'
+  | 'race.brief'
+  | 'steward.assign'
+  | 'steward.review'
+  | 'steward.decide'
+  | 'steward.investigate'
+  | 'steward.review-replay'
+  | 'steward.recommend'
+  | 'tech.inspect'
+  | 'sporting.monitor'
+  | 'safety.assess'
+  | 'safety.report'
+  | 'medical.assess'
+  | 'medical.report'
+  | 'clerk.conditions'
+  | 'clerk.assign-marshals'
+  | 'marshal.report'
+  | 'marshal.flag'
+  | 'marshal.conditions'
+  | 'scrutineer.inspect'
+  | 'pit.monitor'
+  | 'pit.report'
+  | 'timing.validate'
+  | 'timing.report'
+  | 'champ.verify'
+  | 'champ.standings'
+  | 'comms.publish';
+
+/** Logged actions: role permissions and the two role-system actions. */
+export type RoleLogAction = RolePermission | 'role.switch' | 'role.mode';
+
+/** Internal FIA message types between departments. */
+export type MessageKind =
+  | 'incident-report'
+  | 'technical-report'
+  | 'safety-report'
+  | 'race-control'
+  | 'stewarding-decision'
+  | 'official-instruction'
+  | 'investigation-request'
+  | 'urgent-notice';
+
+export interface DeptMessage {
+  id: string;
+  at: number;
+  year: number;
+  round: number;
+  from: FiaRoleId;
+  to: FiaRoleId;
+  kind: MessageKind;
+  subject: string;
+  body: string;
+  /** Id of the decision, incident, case or result this message is about, when there is one. */
+  refId: string | null;
+  read: boolean;
+}
+
+export interface ActionLogEntry {
+  id: string;
+  at: number;
+  year: number;
+  round: number;
+  role: FiaRoleId;
+  actor: 'player' | 'ai';
+  action: RoleLogAction;
+  ok: boolean;
+  summary: string;
+}
+
+/** A major penalty the Chief Steward asks the FIA President to approve. */
+export interface ApprovalRequest {
+  id: string;
+  at: number;
+  year: number;
+  round: number;
+  incidentId: string;
+  penalty: DeptPenalty;
+  requestedBy: FiaRoleId;
+  status: 'pending' | 'approved' | 'rejected';
+  decidedBy: FiaRoleId | null;
+  note: string;
+}
+
+/** The AI agent of one role: its identity, authority and activity history. */
+export interface RoleAgentState {
+  role: FiaRoleId;
+  name: string;
+  authority: string;
+  decisions: number;
+  refused: number;
+  history: AgentLogEntry[];
+}
+
+export interface FiaRolesState {
+  mode: RoleMode;
+  activeRole: FiaRoleId;
+  log: ActionLogEntry[];
+  messages: DeptMessage[];
+  approvals: ApprovalRequest[];
+  agents: RoleAgentState[];
+  /** Track sector the Clerk of the Course has given to the marshal post (1-3). */
+  marshalSector: 1 | 2 | 3;
+  /** Round key of the last marshal post assignment. */
+  marshalAssignedRound: string | null;
+  /** Decision documents and results already published by the Communications Officer. */
+  publishedRefs: string[];
+  /** Round key of the last automatic agent run. */
+  agentRound: string | null;
 }
 
 /** A disqualification decided before the round had a result. */
@@ -843,6 +987,8 @@ export interface World {
   steward: StewardState;
   /** The AI stewarding department: agents, investigations, documents. */
   stewardDept: StewardDeptState;
+  /** The 15 FIA roles: mode, active role, permission log, department messages, agents. */
+  roles: FiaRolesState;
   /** Saved camera preferences. */
   camera: CameraPrefs;
 }

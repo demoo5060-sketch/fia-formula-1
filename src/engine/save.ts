@@ -5,6 +5,7 @@ import { createFinanceState } from './finance';
 import { createStewardDept } from './steward-dept';
 import { normaliseCamera } from './camera';
 import { cloneRegulations } from './data';
+import { normaliseRoles } from './role-defs';
 
 export interface SaveMeta {
   slot: number;
@@ -130,6 +131,7 @@ function saveShapeProblem(parsed: unknown): string | null {
   if (typeof w.raceIndex !== 'number' || !Number.isFinite(w.raceIndex) || w.raceIndex < 0) return 'the race index is not valid.';
   if (w.raceIndex > w.calendar.length) return 'the race index is past the end of the calendar.';
   if (typeof w.year !== 'number' || !Number.isFinite(w.year)) return 'the season year is not valid.';
+  if (w.roles != null && (typeof w.roles !== 'object' || Array.isArray(w.roles))) return 'the roles record is not valid.';
   const teamOk = w.teams.every((t) => t && typeof t === 'object' && typeof (t as { id?: unknown }).id === 'string' && typeof (t as { name?: unknown }).name === 'string');
   if (!teamOk) return 'a team record is not valid.';
   const driverOk = w.drivers.every((d) => d && typeof d === 'object' && typeof (d as { id?: unknown }).id === 'string' && typeof (d as { teamId?: unknown }).teamId === 'string');
@@ -214,6 +216,8 @@ export function migrateWorld(world: World): World {
   // Released and expired contracts do not stay in the save.
   world.finance.contracts = world.finance.contracts.filter((c) => c.status === 'active');
   world.pendingDsq = world.pendingDsq ?? [];
+  // Roles, permissions, department messages and approvals.
+  world.roles = normaliseRoles(world.roles);
   world.camera = normaliseCamera(world.camera);
   if (!world.stewardDept || !Array.isArray(world.stewardDept.agents) || !world.stewardDept.agents.length) {
     world.stewardDept = createStewardDept();

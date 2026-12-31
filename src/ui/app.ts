@@ -8,8 +8,7 @@ import type {
   Mode,
   Staff,
   World,
-  WorldPreset,
-} from '../engine/types';
+  WorldPreset, FiaRoleId, RolePermission } from '../engine/types';
 import {
   advanceSeason,
   auditContracts,
@@ -72,6 +71,8 @@ import {
 import { formatLapTime } from '../engine/rng';
 import { inaccurateCalls, PENALTY_LABELS, repeatOffenders, RULEBOOK, RULEBOOK_MODEL_NOTE } from '../engine/stewards';
 import { decideIncident, pendingForPlayer, setCareerRole } from '../engine/stewarding';
+import { doRoleAction, markMessagesRead, roleDashboard, runRoleAgents, setActiveRole, setRoleMode, unreadCount, type RoleFlagChoice, type RoleTaskItem } from '../engine/roles';
+import { MESSAGE_KIND_LABEL, ROLE_DEFS, roleTitle as roleTitleOf } from '../engine/role-defs';
 import { agentReview, CAREER_ROLES, OFFENCE_LABEL, PENALTY_TEXT, roleDecides } from '../engine/steward-dept';
 import { RaceView, esc } from './raceview';
 import { QualifyingView } from './qualifyingview';
@@ -89,6 +90,7 @@ type Screen =
   | 'history'
   | 'saves'
   | 'stewards'
+  | 'roles'
   | 'rulebook'
   | 'help'
   | 'race'
@@ -294,6 +296,85 @@ export class App {
         const res = decideIncident(this.world, id, penalty);
         this.toast(res.message, res.ok ? 'good' : 'bad');
         if (res.ok) this.autosave();
+        this.render();
+        break;
+      }
+      case 'role-mode': {
+        if (!this.world) break;
+        const res = setRoleMode(this.world, id === 'individual' ? 'individual' : 'management');
+        this.toast(res.message, res.ok ? 'good' : 'info');
+        this.autosave();
+        this.render();
+        break;
+      }
+      case 'role-switch': {
+        if (!this.world) break;
+        const res = setActiveRole(this.world, id as FiaRoleId);
+        markMessagesRead(this.world, id as FiaRoleId);
+        this.toast(res.message, res.ok ? 'good' : 'bad');
+        this.autosave();
+        this.render();
+        break;
+      }
+      case 'role-run-agents': {
+        if (!this.world) break;
+        const r = runRoleAgents(this.world);
+        this.toast(r.ran ? `Role agents finished round work: ${r.acted} action(s) from the recorded data.` : 'The role agents already ran for this round.', r.ran && r.refused ? 'bad' : 'good');
+        this.autosave();
+        this.render();
+        break;
+      }
+      case 'role-task': {
+        if (!this.world) break;
+        const action = id as RolePermission;
+        const res = doRoleAction(this.world, { action, incidentId: el.dataset.inc || undefined, raceIncidentId: el.dataset.raceInc || undefined });
+        this.toast(res.message, res.ok ? 'good' : 'bad');
+        this.autosave();
+        this.render();
+        break;
+      }
+      case 'role-decide': {
+        if (!this.world) break;
+        const penalty = (el.dataset.penalty ?? 'nfa') as DeptPenalty;
+        const res = doRoleAction(this.world, { action: 'steward.decide', incidentId: id, penalty });
+        this.toast(res.message, res.ok ? 'good' : 'bad');
+        this.autosave();
+        this.render();
+        break;
+      }
+      case 'role-approve':
+      case 'role-reject': {
+        if (!this.world) break;
+        const res = doRoleAction(this.world, { action: action === 'role-approve' ? 'president.approve' : 'president.reject', approvalId: id });
+        this.toast(res.message, res.ok ? 'good' : 'bad');
+        this.autosave();
+        this.render();
+        break;
+      }
+      case 'role-flag': {
+        if (!this.world) break;
+        const sel = this.root.querySelector<HTMLSelectElement>('#role-sector');
+        const sector = sel && sel.value ? (Number(sel.value) as 1 | 2 | 3) : null;
+        const res = doRoleAction(this.world, { action: 'race.flag', flag: id as RoleFlagChoice, sector });
+        this.toast(res.message, res.ok ? 'good' : 'bad');
+        this.autosave();
+        this.render();
+        break;
+      }
+      case 'role-pit': {
+        if (!this.world) break;
+        const res = doRoleAction(this.world, { action: 'race.pit-lane', pitClosed: id === 'closed' });
+        this.toast(res.message, res.ok ? 'good' : 'bad');
+        this.autosave();
+        this.render();
+        break;
+      }
+      case 'role-pen': {
+        if (!this.world) break;
+        const sel = this.root.querySelector<HTMLSelectElement>('#role-driver');
+        const res = doRoleAction(this.world, { action: 'race.penalty', driverId: sel?.value, quickPenalty: id as '5s' | '10s' | 'drive-through' | 'stop-go' | 'dsq' | 'warning' });
+        this.toast(res.message, res.ok ? 'good' : 'bad');
+        this.autosave();
         this.render();
         break;
       }
@@ -754,6 +835,7 @@ export class App {
       { id: 'regs', label: 'Rules' },
       { id: 'cases', label: 'Cases' },
       { id: 'stewards', label: 'Stewards' },
+      { id: 'roles', label: 'Roles' },
       { id: 'champ', label: 'Standings' },
       { id: 'history', label: 'History' },
       { id: 'saves', label: 'Saves' },
@@ -802,6 +884,8 @@ export class App {
         return this.renderSaves();
       case 'stewards':
         return this.renderStewards();
+      case 'roles':
+        return this.renderRoles();
       case 'rulebook':
         return this.renderRulebook();
       case 'help':
@@ -931,6 +1015,7 @@ export class App {
                 <li>Allocate departmental budgets and protect the FIA's reputation.</li>
                 <li>Run Race Control: flags, safety car, red flags, restarts, penalties.</li>
                 <li>Write technical, sporting, financial, safety and penalty rules.</li>
+                <li>Work in any of the 15 FIA roles on the Roles screen. Each role has its own dashboard, tasks, messages and permissions. An action outside your role is refused and logged.</li>
                 <li>Investigate incidents and publish decisions that teams may appeal.</li>
                 <li>Oversee multiple championships and a persistent history.</li>
               </ul>
@@ -2352,6 +2437,227 @@ export class App {
       <div class="panel mt-16"><div class="panel-body row between wrap">
         <span class="small muted">During a race, an incident panel pauses the race. Let it go, investigate, or give a penalty. Your call shows on the timing tower at once.</span>
         <button class="btn ghost small" data-action="nav" data-id="stewards">Season log</button>
+      </div></div>
+    `;
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* FIA roles and departments (Part 23)                              */
+  /* ---------------------------------------------------------------- */
+
+  private renderRoleItem(t: RoleTaskItem, role: FiaRoleId): string {
+    const btns: string[] = [];
+    const inc = t.incidentId ? esc(t.incidentId) : '';
+    if (t.action === 'president.approve') {
+      btns.push(`<button class="btn small primary" data-action="role-approve" data-id="${esc(t.approvalId ?? '')}">Approve</button>`);
+      btns.push(`<button class="btn small ghost" data-action="role-reject" data-id="${esc(t.approvalId ?? '')}">Reject</button>`);
+    } else if (t.action === 'steward.decide') {
+      const rec = t.penalty ?? 'nfa';
+      if (role === 'steward') {
+        btns.push(`<button class="btn small" data-action="role-task" data-id="steward.investigate" data-inc="${inc}">Investigate</button>`);
+        btns.push(`<button class="btn small" data-action="role-task" data-id="steward.review-replay" data-inc="${inc}">Review replay</button>`);
+        btns.push(`<button class="btn small" data-action="role-task" data-id="steward.recommend" data-inc="${inc}">Recommend</button>`);
+      } else {
+        btns.push(`<button class="btn small" data-action="role-task" data-id="steward.assign" data-inc="${inc}">Assign</button>`);
+        btns.push(`<button class="btn small" data-action="role-task" data-id="steward.review" data-inc="${inc}">Consistency review</button>`);
+      }
+      btns.push(`<button class="btn small primary" data-action="role-decide" data-id="${inc}" data-penalty="${rec}">Rule: ${esc(PENALTY_TEXT[rec])}</button>`);
+      btns.push(`<button class="btn small ghost" data-action="role-decide" data-id="${inc}" data-penalty="nfa">No further action</button>`);
+    } else if (t.action === 'race.flag') {
+      btns.push(`<button class="btn small primary" data-action="role-flag" data-id="restart">Restart behind the Safety Car</button>`);
+    } else if (t.action) {
+      const label = t.action === 'marshal.flag' ? 'Show local yellow' : t.action === 'comms.publish' ? 'Publish' : t.action === 'race.brief' ? 'Send brief' : t.action === 'marshal.report' || t.action === 'pit.report' ? 'Report' : 'Run';
+      btns.push(`<button class="btn small primary" data-action="role-task" data-id="${t.action}"${t.incidentId ? ` data-inc="${esc(t.incidentId)}"` : ''}${t.raceIncidentId ? ` data-race-inc="${esc(t.raceIncidentId)}"` : ''}>${label}</button>`);
+    }
+    return `<div class="incident-card" style="margin-bottom:8px">
+      <div class="row" style="justify-content:space-between;align-items:flex-start">
+        <b class="small">${esc(t.title)}</b>
+        <span class="badge ${t.kind === 'decision' ? 'yellow' : 'blue'}">${t.kind === 'decision' ? 'Pending decision' : 'Task'}</span>
+      </div>
+      <div class="tiny muted" style="margin:4px 0 6px">${esc(t.detail)}</div>
+      ${btns.length ? `<div class="row wrap" style="gap:5px">${btns.join('')}</div>` : ''}
+    </div>`;
+  }
+
+  private renderRoles(): string {
+    const w = this.world!;
+    const role = w.roles.activeRole;
+    const db = roleDashboard(w, role);
+    const mode = w.roles.mode;
+    const race = w.lastRace;
+    const roleChips = ROLE_DEFS.map((def) => {
+      const unread = unreadCount(w, def.id);
+      const pending = db.oversight.find((o) => o.role === def.id)?.pending ?? 0;
+      return `<button class="chip ${def.id === role ? 'active' : ''}" data-action="role-switch" data-id="${def.id}">${esc(def.title)}${unread ? ` <span class="badge red">${unread}</span>` : ''}${pending ? ` <span class="badge yellow">${pending}</span>` : ''}</button>`;
+    }).join('');
+
+    let controls = '';
+    if (role === 'race-director' && race) {
+      const sectorSel = `<select id="role-sector"><option value="">Whole track</option><option value="1">Sector 1</option><option value="2">Sector 2</option><option value="3">Sector 3</option></select>`;
+      const driverSel = `<select id="role-driver">${race.cars.map((c) => `<option value="${esc(c.driverId)}">${esc(getDriver(w, c.driverId).name)}</option>`).join('')}</select>`;
+      controls = `<div class="panel mt-16">
+        <div class="panel-head"><h3>Race Director controls</h3><span class="badge ${race.finalized ? '' : 'teal'}">${esc(race.finalized ? 'Session finished' : race.status)}</span></div>
+        <div class="panel-body stack">
+          <div class="form-row">
+            <label class="field"><span>Flag sector (yellow flags only)</span>${sectorSel}</label>
+            <div class="row wrap" style="gap:5px">
+              <button class="btn small" data-action="role-flag" data-id="yellow">Yellow</button>
+              <button class="btn small" data-action="role-flag" data-id="double-yellow">Double yellow</button>
+              <button class="btn small" data-action="role-flag" data-id="sc">Safety Car</button>
+              <button class="btn small" data-action="role-flag" data-id="vsc">VSC</button>
+              <button class="btn small" data-action="role-flag" data-id="red">Red flag</button>
+              <button class="btn small" data-action="role-flag" data-id="green">Green</button>
+              <button class="btn small" data-action="role-flag" data-id="restart">Restart</button>
+            </div>
+          </div>
+          <div class="row wrap" style="gap:6px">
+            <button class="btn small" data-action="role-pit" data-id="${race.pitClosed ? 'open' : 'closed'}">${race.pitClosed ? 'Open pit lane' : 'Close pit lane'}</button>
+            <span class="tiny muted">Pit lane: ${race.pitClosed ? 'CLOSED' : 'OPEN'}</span>
+          </div>
+          <div class="form-row">
+            <label class="field"><span>Race-control penalty (live session)</span>${driverSel}</label>
+            <div class="row wrap" style="gap:5px">
+              ${[['warning', 'Warning'], ['5s', '5s'], ['10s', '10s'], ['drive-through', 'Drive-through'], ['stop-go', 'Stop-go'], ['dsq', 'DSQ']].map(([id, label]) => `<button class="btn small" data-action="role-pen" data-id="${id}">${label}</button>`).join('')}
+            </div>
+          </div>
+        </div>
+      </div>`;
+    }
+
+    // Shared action buttons: every permission of the role that needs no parameter here.
+    const quick = db.permissions.filter((p) => !['steward.decide', 'president.approve', 'president.reject', 'race.flag', 'race.pit-lane', 'race.penalty'].includes(p.id));
+    const quickButtons = quick
+      .map((p) => `<button class="btn small ghost" data-action="role-task" data-id="${p.id}" title="${esc(p.label)}">${esc(p.id === 'steward.review-replay' ? 'Replay review is done per case' : p.label.length > 46 ? `${p.label.slice(0, 44)}…` : p.label)}</button>`)
+      .join('');
+
+    return `
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">Part 23 · Roles and departments</div>
+          <h1>FIA roles</h1>
+          <p class="sub">Fifteen roles, each with its own job, dashboard and permissions. A role can do only what its permissions allow. Every action and every refusal goes into the action log.</p>
+        </div>
+        <div class="chips">
+          <button class="chip ${mode === 'individual' ? 'active' : ''}" data-action="role-mode" data-id="individual">Individual Role Mode</button>
+          <button class="chip ${mode === 'management' ? 'active' : ''}" data-action="role-mode" data-id="management">FIA Management Mode</button>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>${mode === 'individual' ? 'Individual Role Mode: pick one role and do its job' : 'FIA Management Mode: run the whole FIA and supervise every department'}</h3><span class="badge teal">15 ROLES</span></div>
+        <div class="panel-body stack">
+          <div class="chips">${roleChips}</div>
+          <p class="tiny muted" style="margin:0">${mode === 'individual'
+            ? 'You work in the selected role. Other departments are run by their AI agents. You may switch role at any time: the new role has its own permissions, and earlier decisions, messages and the log are kept.'
+            : 'You supervise the whole organisation. Switch into any role to act in it. A role switch never bypasses a permission: each action is checked against the role that holds it.'}</p>
+          <div class="row wrap" style="gap:6px">
+            <span class="small">Acting as <b>${esc(db.title)}</b> · AI agent <b>${esc(db.agent.name)}</b></span>
+            <button class="btn small ghost" data-action="role-run-agents">Run role agents for this round</button>
+          </div>
+        </div>
+      </div>
+
+      ${mode === 'management' ? `<div class="panel mt-16">
+        <div class="panel-head"><h3>Organisation overview</h3><span class="badge">${db.oversight.reduce((a, o) => a + o.unread, 0)} unread · ${db.oversight.reduce((a, o) => a + o.pending, 0)} open item(s)</span></div>
+        <div class="panel-body stack">
+          ${db.oversight.map((o) => `<div class="row wrap" style="justify-content:space-between;gap:6px">
+            <span class="small"><b>${esc(o.title)}</b>${o.unread ? ` <span class="badge red">${o.unread} new</span>` : ''}${o.pending ? ` <span class="badge yellow">${o.pending} open</span>` : ''}</span>
+            <span class="tiny muted" style="flex:1 1 160px;text-align:right">${esc(o.lastAction.length > 90 ? `${o.lastAction.slice(0, 88)}…` : o.lastAction)}</span>
+            <button class="btn small ghost" data-action="role-switch" data-id="${o.role}">Open</button>
+          </div>`).join('')}
+        </div>
+      </div>` : ''}
+
+      <div class="grid cols-2 mt-16" style="align-items:start">
+        <div class="stack">
+          <div class="panel">
+            <div class="panel-head"><h3>${esc(db.title)} — dashboard</h3><span class="badge teal">${esc(db.deptName)}</span></div>
+            <div class="panel-body stack">
+              <div>
+                <div class="tiny dim" style="margin-bottom:4px">RESPONSIBILITIES</div>
+                <ul class="small" style="margin:0;padding-left:18px">${db.responsibilities.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>
+              </div>
+              <div>
+                <div class="tiny dim" style="margin-bottom:4px">PERMISSIONS (${db.permissions.length})</div>
+                <div class="row wrap" style="gap:4px">${db.permissions.map((p) => `<span class="badge blue wrap-badge">${esc(p.label)}</span>`).join('')}</div>
+              </div>
+              <div class="tiny muted">AI agent: <b>${esc(db.agent.name)}</b> — ${esc(db.agent.authority)}</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><h3>Pending decisions</h3><span class="badge ${db.decisions.length ? 'yellow' : ''}">${db.decisions.length}</span></div>
+            <div class="panel-body">
+              ${db.decisions.length ? db.decisions.map((t) => this.renderRoleItem(t, role)).join('') : '<div class="empty">No decision is waiting for this role.</div>'}
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><h3>Active tasks</h3><span class="badge ${db.tasks.length ? 'blue' : ''}">${db.tasks.length}</span></div>
+            <div class="panel-body">
+              ${db.tasks.length ? db.tasks.map((t) => this.renderRoleItem(t, role)).join('') : '<div class="empty">No open task for this role this round.</div>'}
+            </div>
+          </div>
+
+          ${controls}
+
+          <div class="panel">
+            <div class="panel-head"><h3>Role actions</h3><span class="badge">${esc(roleTitleOf(role))}</span></div>
+            <div class="panel-body stack">
+              <div class="row wrap" style="gap:5px">${quickButtons || '<span class="tiny muted">This role acts through the decisions above.</span>'}</div>
+              <div class="tiny muted">Only the permissions of ${esc(db.title)} are shown. An action outside this role is refused and logged.</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="stack">
+          <div class="panel">
+            <div class="panel-head"><h3>Race information for this role</h3><span class="badge ${race && !race.finalized ? 'teal' : ''}">${race ? `R${race.round}` : 'NO SESSION'}</span></div>
+            <div class="panel-body stack">
+              ${db.raceInfo.map((line) => `<div class="small">${esc(line)}</div>`).join('')}
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><h3>Notifications</h3><span class="badge ${db.unread ? 'red' : ''}">${db.unread} unread</span></div>
+            <div class="panel-body stack">
+              ${db.notifications.length ? db.notifications.map((m) => `<div class="news-item">
+                <div class="row" style="justify-content:space-between;gap:6px"><b class="small">${esc(m.subject)}</b><span class="badge ${m.read ? '' : 'red'}">${esc(MESSAGE_KIND_LABEL[m.kind])}</span></div>
+                <div class="tiny muted" style="margin:2px 0 4px">From ${esc(roleTitleOf(m.from))} · round ${m.round} · ${esc(w.year)}${m.read ? '' : ' · NEW'}</div>
+                <div class="tiny">${esc(m.body)}</div>
+              </div>`).join('') : '<div class="empty">No message for this role.</div>'}
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><h3>Department status</h3><span class="badge">${esc(db.deptName)}</span></div>
+            <div class="panel-body stack">
+              <div class="small">Head: <b>${esc(db.deptHead)}</b> · staff ${db.deptStaff} · morale ${db.deptMorale}</div>
+              <div class="small">Performance: <b>${db.deptPerformance}</b>/100 · budget $${db.deptBudget.toFixed(1)}M</div>
+              <div class="meter-row"><div class="meter ${db.deptPerformance < 55 ? 'red' : db.deptPerformance < 75 ? 'yellow' : 'green'}"><span style="width:${db.deptPerformance}%"></span></div><b>${db.deptPerformance}</b></div>
+              <div class="tiny dim">Department data comes from the FIA headquarters. Staff and budgets are managed on the HQ screen.</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><h3>AI agent</h3><span class="badge teal">${esc(db.agent.name)}</span></div>
+            <div class="panel-body stack">
+              <div class="tiny muted">${esc(db.agent.authority)}</div>
+              <div class="small">Actions recorded: ${db.agent.decisions} · refused actions: ${db.agent.refused}</div>
+              ${db.agent.history.length ? db.agent.history.map((h) => `<div class="tiny"><span class="dim">R${h.round}</span> ${esc(h.text)}</div>`).join('') : '<div class="tiny dim">No activity yet. The agent works at the end of each race round from the recorded data.</div>'}
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><h3>Recent actions</h3><span class="badge">${db.recent.length}</span></div>
+            <div class="panel-body stack">
+              ${db.recent.length ? db.recent.map((l) => `<div class="tiny"><span class="badge ${l.ok ? 'green' : 'red'}">${l.actor === 'ai' ? 'AI' : 'YOU'}</span> <span class="dim">R${l.round}${l.year}</span> ${esc(l.summary)}</div>`).join('') : '<div class="empty">No action recorded for this role yet.</div>'}
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="panel mt-16"><div class="panel-body row between wrap">
+        <span class="small muted">All ${w.roles.log.length} logged action(s) are kept across role switches. Rules of our own are marked as model rules. Messages quote recorded race, steward, technical and timing data only.</span>
+        <button class="btn ghost small" data-action="role-run-agents">Run role agents for this round</button>
       </div></div>
     `;
   }

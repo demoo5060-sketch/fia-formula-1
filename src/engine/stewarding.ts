@@ -328,7 +328,8 @@ function applyPenalty(world: World, incident: DeptIncident, penalty: DeptPenalty
 /* Decision and document                                               */
 /* ------------------------------------------------------------------ */
 
-function publishDecision(world: World, incidentId: string, penalty: DeptPenalty, decidedByRole: string | null, result: RaceResult | null): { ok: boolean; message: string } {
+/** Publish a decision for one investigation. Used by the department and by the role actions. */
+export function publishDecision(world: World, incidentId: string, penalty: DeptPenalty, decidedByRole: string | null, result: RaceResult | null): { ok: boolean; message: string } {
   const dept = world.stewardDept;
   const inc = dept.incidents.find((i) => i.id === incidentId);
   if (!inc) return { ok: false, message: 'Investigation not found.' };
@@ -583,6 +584,7 @@ export function runStewardDepartment(world: World, race: RaceState, result: Race
       otherIds,
       teamId: team.id,
       description: ri.description,
+      raceIncidentId: ri.id,
       detectedBy: investigation?.name ?? 'Investigation Agent',
       reportedToRaceControl: true,
       assignedTo: incidentAgent.name,

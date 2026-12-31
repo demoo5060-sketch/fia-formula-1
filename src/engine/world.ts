@@ -34,6 +34,7 @@ import {
 import { defaultCamera } from './camera';
 import { Rng, clamp, round2, uid } from './rng';
 import { createStewardDept } from './steward-dept';
+import { createRolesState } from './role-defs';
 import {
   BUDGET_LIMITS,
   auditAllowance,
@@ -229,6 +230,7 @@ export function createWorld(opts: CreateOptions): World {
     },
     steward: { pending: null, nextLap: 3, decisions: [], correct: 0, wrong: 0, streak: 0, pressure: 0, complaints: 0, reviewedIds: [] },
     stewardDept: createStewardDept(),
+    roles: createRolesState(),
     camera: defaultCamera(),
   };
 
